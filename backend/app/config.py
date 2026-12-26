@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     llm_max_tokens: int = Field(default=256, ge=32, le=2048)
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     enable_llm_response_rephrase: bool = False
+    mcp_internal_url: str = ""
 
 
 @lru_cache

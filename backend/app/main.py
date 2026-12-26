@@ -7,14 +7,18 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.routing import Route
 
-from app.api import addresses, auth, cart, orders, profile, restaurants
+from app.api import addresses, auth, cart, chat, orders, profile, restaurants
 from app.config import get_settings
 from app.db import check_database_connection, dispose_engine
 from app.errors import AppError
 from app.mcp_server.server import create_mcp_server
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *,
+    mcp_url: str | None = None,
+    llm_provider: object | None = None,
+) -> FastAPI:
     """Create and configure the FastAPI instance with mounted /mcp server."""
     settings = get_settings()
     mcp_server, mcp_asgi_app = create_mcp_server()
@@ -68,6 +72,11 @@ def create_app() -> FastAPI:
     app.include_router(restaurants.router)
     app.include_router(cart.router)
     app.include_router(orders.router)
+    app.include_router(chat.router)
+    if mcp_url is not None:
+        app.state.mcp_url = mcp_url
+    if llm_provider is not None:
+        app.state.llm_provider = llm_provider
     app.router.routes.append(
         Route("/mcp", endpoint=mcp_asgi_app, methods=["GET", "POST", "DELETE"])
     )
