@@ -5,25 +5,29 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.routing import Route
 
 from app.api import addresses, auth, cart, orders, profile, restaurants
 from app.config import get_settings
 from app.db import check_database_connection, dispose_engine
 from app.errors import AppError
-
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Manage application startup and clean database pool shutdown."""
-    try:
-        yield
-    finally:
-        dispose_engine()
+from app.mcp_server.server import create_mcp_server
 
 
 def create_app() -> FastAPI:
-    """Create and configure the FastAPI instance."""
+    """Create and configure the FastAPI instance with mounted /mcp server."""
     settings = get_settings()
+    mcp_server, mcp_asgi_app = create_mcp_server()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Manage MCP Streamable HTTP session manager and DB pool shutdown."""
+        async with mcp_server.session_manager.run():
+            try:
+                yield
+            finally:
+                dispose_engine()
+
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
@@ -64,6 +68,9 @@ def create_app() -> FastAPI:
     app.include_router(restaurants.router)
     app.include_router(cart.router)
     app.include_router(orders.router)
+    app.router.routes.append(
+        Route("/mcp", endpoint=mcp_asgi_app, methods=["GET", "POST", "DELETE"])
+    )
 
     return app
 

@@ -76,6 +76,8 @@ class SearchRestaurantsArgs(BaseModel):
     cuisine: str | None = None
     query: str | None = None
     open_only: bool = True
+    min_rating: float | None = Field(default=None, ge=0, le=5)
+    max_price_band: int | None = Field(default=None, ge=1, le=4)
     diet: Literal["veg", "egg", "nonveg", "jain"] | None = None
     exclude_allergens: list[str] = Field(default_factory=list)
     max_price: int | None = Field(default=None, gt=0)
@@ -112,7 +114,14 @@ class ViewCartArgs(BaseModel):
 
 
 class PreviewOrderArgs(BaseModel):
+    """MCP `preview_order` arguments (accepts optional owned address UUID only)."""
+
     model_config = ConfigDict(extra="forbid")
+
+    address_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+    )
 
 
 class PlaceOrderArgs(BaseModel):
