@@ -88,7 +88,7 @@ _TOOL_SPECS: tuple[tuple[str, str, type], ...] = (
     ),
     (
         "cancel_order",
-        "Cancel an eligible PLACED or CONFIRMED order owned by the authenticated user.",
+        "Cancel an eligible PLACED or ACCEPTED order owned by the authenticated user.",
         CancelOrderArgs,
     ),
 )

@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
@@ -29,7 +30,22 @@ from app.services.pricing import (
     validate_dish_safety,
 )
 
-CANCELLABLE_STATUSES = frozenset({"PLACED", "CONFIRMED"})
+LIFECYCLE_STATUSES = (
+    "PLACED",
+    "ACCEPTED",
+    "PREPARING",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+)
+_STATUS_RANK: dict[str, int] = {
+    "PLACED": 0,
+    "ACCEPTED": 1,
+    "PREPARING": 2,
+    "OUT_FOR_DELIVERY": 3,
+    "DELIVERED": 4,
+    "CANCELLED": 5,
+}
+CANCELLABLE_STATUSES = frozenset({"PLACED", "ACCEPTED"})
 
 
 def _generate_order_code() -> str:
@@ -401,7 +417,8 @@ def _redeem_locked_preview(
         OrderStatusEvent(
             order_id=order.id,
             status="PLACED",
-            note="Order confirmed and placed.",
+            note="Order placed.",
+            created_at=order.placed_at,
         )
     )
 
@@ -522,34 +539,82 @@ def confirm_pending_preview_for_user(
         raise
 
 
-def _compute_effective_status(order: Order) -> tuple[str, list[dict[str, Any]]]:
-    events = [
-        {
-            "status": ev.status,
-            "note": ev.note,
-            "timestamp": ev.created_at.isoformat() if ev.created_at else None,
-        }
-        for ev in order.status_events
+def _lifecycle_milestones(order: Order) -> list[tuple[str, datetime, str]]:
+    """Return deterministic (status, milestone_timestamp, note) tuples after PLACED."""
+    placed_at = order.placed_at
+    accepted_at = placed_at + timedelta(minutes=1)
+    preparing_at = placed_at + timedelta(minutes=3)
+    out_offset = max(3, min(order.eta_minutes, max(5, order.eta_minutes - 10)))
+    out_at = placed_at + timedelta(minutes=out_offset)
+    if out_at <= preparing_at:
+        out_at = preparing_at
+    delivered_at = placed_at + timedelta(minutes=order.eta_minutes)
+    if delivered_at < out_at:
+        delivered_at = out_at
+    return [
+        ("ACCEPTED", accepted_at, "Order accepted by restaurant."),
+        ("PREPARING", preparing_at, "Kitchen started preparing your order."),
+        ("OUT_FOR_DELIVERY", out_at, "Order picked up and out for delivery."),
+        ("DELIVERED", delivered_at, "Order delivered."),
     ]
-    if order.status == "CANCELLED":
-        return "CANCELLED", events
 
-    elapsed_minutes = (datetime.now(UTC) - order.placed_at).total_seconds() / 60.0
-    prep_estimate = max(5, order.eta_minutes - 10)
-    if elapsed_minutes >= order.eta_minutes:
-        status = "DELIVERED"
-    elif elapsed_minutes >= prep_estimate:
-        status = "OUT_FOR_DELIVERY"
-    elif elapsed_minutes >= 3:
-        status = "PREPARING"
-    elif elapsed_minutes >= 1:
-        status = "CONFIRMED"
-    else:
-        status = "PLACED"
-    return status, events
+
+def _advance_locked_order(db: Session, order: Order, *, now: datetime | None = None) -> bool:
+    """Persist any elapsed deterministic lifecycle transitions on a FOR UPDATE locked Order.
+
+    Idempotent and concurrency-safe: backed by row lock AND
+    `UNIQUE(order_id, status)` via `ON CONFLICT DO NOTHING`.
+    Returns True if `order.status` or `order_status_events` changed.
+    """
+    if order.status in {"CANCELLED", "DELIVERED"}:
+        return False
+
+    ref_now = now or datetime.now(UTC)
+    existing_statuses = set(
+        db.scalars(
+            select(OrderStatusEvent.status).where(OrderStatusEvent.order_id == order.id)
+        ).all()
+    )
+
+    changed = False
+    latest_status = order.status
+    latest_rank = _STATUS_RANK.get(latest_status, 0)
+
+    for status, milestone_ts, note in _lifecycle_milestones(order):
+        if ref_now < milestone_ts:
+            continue
+        target_rank = _STATUS_RANK[status]
+        if status not in existing_statuses:
+            stmt = (
+                pg_insert(OrderStatusEvent)
+                .values(
+                    id=uuid.uuid4(),
+                    order_id=order.id,
+                    status=status,
+                    note=note,
+                    created_at=milestone_ts,
+                )
+                .on_conflict_do_nothing(
+                    index_elements=["order_id", "status"],
+                )
+            )
+            res = db.execute(stmt)
+            if (res.rowcount or 0) > 0:
+                changed = True
+            existing_statuses.add(status)
+        if target_rank > latest_rank:
+            latest_status = status
+            latest_rank = target_rank
+
+    if latest_status != order.status:
+        order.status = latest_status
+        changed = True
+
+    return changed
 
 
 def _serialize_order(db: Session, order: Order, restaurant: Restaurant | None = None) -> dict[str, Any]:
+    db.expire_all()
     loaded = db.scalar(
         select(Order)
         .options(selectinload(Order.items), selectinload(Order.status_events))
@@ -559,11 +624,25 @@ def _serialize_order(db: Session, order: Order, restaurant: Restaurant | None = 
     if restaurant is None:
         restaurant = db.scalar(select(Restaurant).where(Restaurant.id == loaded.restaurant_id))
 
-    effective_status, events = _compute_effective_status(loaded)
+    ordered_events = sorted(
+        loaded.status_events,
+        key=lambda ev: (
+            ev.created_at if ev.created_at is not None else datetime.min.replace(tzinfo=UTC),
+            _STATUS_RANK.get(ev.status, 99),
+        ),
+    )
+    events = [
+        {
+            "status": ev.status,
+            "note": ev.note,
+            "timestamp": ev.created_at.isoformat() if ev.created_at else None,
+        }
+        for ev in ordered_events
+    ]
     return {
         "order_id": str(loaded.id),
         "order_code": loaded.order_code,
-        "status": effective_status,
+        "status": loaded.status,
         "restaurant": {
             "id": loaded.restaurant_id,
             "name": restaurant.name if restaurant else None,
@@ -615,16 +694,30 @@ def _find_owned_order(db: Session, user: User, order_ref: str, *, for_update: bo
 
 
 def list_orders(db: Session, user: User) -> list[dict[str, Any]]:
-    orders = db.scalars(
-        select(Order)
-        .where(Order.user_id == user.id)
-        .order_by(Order.placed_at.desc())
-    ).all()
-    return [_serialize_order(db, o) for o in orders]
+    order_ids = list(
+        db.scalars(
+            select(Order.id)
+            .where(Order.user_id == user.id)
+            .order_by(Order.placed_at.desc())
+        ).all()
+    )
+    results: list[dict[str, Any]] = []
+    for oid in order_ids:
+        locked = db.scalar(
+            select(Order).where(Order.id == oid, Order.user_id == user.id).with_for_update()
+        )
+        if locked is None:
+            continue
+        _advance_locked_order(db, locked)
+        db.commit()
+        results.append(_serialize_order(db, locked))
+    return results
 
 
 def track_order(db: Session, user: User, order_ref: str) -> dict[str, Any]:
-    order = _find_owned_order(db, user, order_ref)
+    order = _find_owned_order(db, user, order_ref, for_update=True)
+    _advance_locked_order(db, order)
+    db.commit()
     return _serialize_order(db, order)
 
 
@@ -636,29 +729,33 @@ def cancel_order(
     reason: str | None = None,
 ) -> dict[str, Any]:
     order = _find_owned_order(db, user, order_ref, for_update=True)
-    loaded = db.scalar(
-        select(Order).options(selectinload(Order.status_events)).where(Order.id == order.id)
-    )
-    assert loaded is not None
-    effective_status, _ = _compute_effective_status(loaded)
+    _advance_locked_order(db, order)
 
-    if effective_status not in CANCELLABLE_STATUSES:
+    if order.status not in CANCELLABLE_STATUSES:
+        db.commit()
         raise AppError(
             code="ORDER_NOT_CANCELLABLE",
-            message=f"Orders in status '{effective_status}' cannot be cancelled.",
+            message=f"Orders in status '{order.status}' cannot be cancelled.",
             status_code=409,
-            details={"current_status": effective_status},
+            details={"current_status": order.status},
         )
 
     clean_reason = reason.strip() if reason else "Cancelled by user."
-    loaded.status = "CANCELLED"
-    loaded.cancelled_reason = clean_reason
-    db.add(
-        OrderStatusEvent(
-            order_id=loaded.id,
+    cancel_ts = datetime.now(UTC)
+    if order.placed_at and cancel_ts < order.placed_at:
+        cancel_ts = order.placed_at
+    order.status = "CANCELLED"
+    order.cancelled_reason = clean_reason
+    db.execute(
+        pg_insert(OrderStatusEvent)
+        .values(
+            id=uuid.uuid4(),
+            order_id=order.id,
             status="CANCELLED",
             note=clean_reason,
+            created_at=cancel_ts,
         )
+        .on_conflict_do_nothing(index_elements=["order_id", "status"])
     )
     db.commit()
-    return _serialize_order(db, loaded)
+    return _serialize_order(db, order)

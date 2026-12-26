@@ -160,7 +160,7 @@ class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('PLACED', 'CONFIRMED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
+            "status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED')",
             name="ck_orders_status",
         ),
         Index("ix_orders_user_id_placed_at", "user_id", "placed_at"),
@@ -264,7 +264,14 @@ class OrderStatusEvent(Base):
     """Audit trail of order status transitions."""
 
     __tablename__ = "order_status_events"
-    __table_args__ = (Index("ix_order_status_events_order_id", "order_id"),)
+    __table_args__ = (
+        Index("ix_order_status_events_order_id", "order_id"),
+        UniqueConstraint(
+            "order_id",
+            "status",
+            name="uq_order_status_events_order_id_status",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

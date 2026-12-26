@@ -211,10 +211,10 @@ export function OrdersView({ refreshToken }: Props) {
                 </div>
               )}
 
-              {(selected.status === "PLACED" || selected.status === "CONFIRMED") && (
+              {(selected.status === "PLACED" || selected.status === "ACCEPTED") && (
                 <div className="rounded-lg border border-red-200 bg-red-50/70 p-3">
                   <p className="mb-2 text-xs font-semibold text-red-800">
-                    Cancel Order (allowed while PLACED or CONFIRMED)
+                    Cancel Order (allowed while PLACED or ACCEPTED)
                   </p>
                   <div className="flex gap-2">
                     <input

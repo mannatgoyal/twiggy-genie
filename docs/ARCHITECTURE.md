@@ -501,18 +501,18 @@ All original IDs and fields from `data/restaurants.json` and `data/dishes.json` 
 ```mermaid
 stateDiagram-v2
     [*] --> PLACED: place_order (valid confirmation_id)
-    PLACED --> CONFIRMED: auto/restaurant accept
-    CONFIRMED --> PREPARING: kitchen starts
+    PLACED --> ACCEPTED: auto/restaurant accept
+    ACCEPTED --> PREPARING: kitchen starts
     PREPARING --> OUT_FOR_DELIVERY: rider picked up
     OUT_FOR_DELIVERY --> DELIVERED: dropped off
     PLACED --> CANCELLED: cancel_order
-    CONFIRMED --> CANCELLED: cancel_order
+    ACCEPTED --> CANCELLED: cancel_order
     DELIVERED --> [*]
     CANCELLED --> [*]
 ```
 
-- **Cancellation:** Allowed in `PLACED` and `CONFIRMED`; rejected in `PREPARING`/`OUT_FOR_DELIVERY`/`DELIVERED`/already `CANCELLED` with `ORDER_NOT_CANCELLABLE`.
-- **Simulated progression:** Deterministic elapsed timeline computed from `placed_at` (`PLACED` → `CONFIRMED` +1m → `PREPARING` +3m → `OUT_FOR_DELIVERY` +`max_prep_minutes` → `DELIVERED` +`eta_minutes`), unless explicitly `CANCELLED`.
+- **Cancellation:** Allowed in `PLACED` and `ACCEPTED`; rejected in `PREPARING`/`OUT_FOR_DELIVERY`/`DELIVERED`/already `CANCELLED` with `ORDER_NOT_CANCELLABLE`.
+- **Simulated progression:** Deterministic elapsed timeline computed from `placed_at` (`PLACED` → `ACCEPTED` +1m → `PREPARING` +3m → `OUT_FOR_DELIVERY` +`max(5, eta_minutes - 10)` → `DELIVERED` +`eta_minutes`), persisted idempotently into `orders.status` and `order_status_events` under `SELECT ... FOR UPDATE` with `UNIQUE(order_id, status)` unless explicitly `CANCELLED`.
 - **Pricing (integers, ₹):** `subtotal = sum(price * qty)`, `delivery_fee = 0 if subtotal >= 500 else 30`, `tax = round(subtotal * 0.05)`, `total_amount = subtotal + delivery_fee + tax`. Always computed server-side.
 - **ETA (minutes):** `max(prep_minutes) + max(5, ceil(haversine_km(rest, addr) / 25.0 * 60))`.
 
@@ -546,7 +546,7 @@ Transport: **Streamable HTTP** via official `mcp` Python SDK (`FastMCP`), mounte
 | 5 | `preview_order` | *(none; uses default address)* | `address_id` | **JWT required.** Blocks empty cart, closed restaurant, foreign/missing address, city mismatch, diet/allergen violation. Issues hashed CSPRNG `confirmation_id` bound to `cart_hash` + `address_id` |
 | 6 | `place_order` | `confirmation_id` | `high_value_confirmed` (`false`), `payment_method` (`COD`) | **JWT required.** Atomic `SELECT ... FOR UPDATE` redemption (Section 15); rejects invalid/expired/invalidated/replayed/mutated tokens & `>₹2,000` without `high_value_confirmed: true` |
 | 7 | `track_order` | `order_id` *(UUID or `order_code`)* | *(none)* | **JWT required.** Scoped to `user_id == current_user.id` |
-| 8 | `cancel_order` | `order_id` *(UUID or `order_code`)* | `reason` | **JWT required.** Scoped to `user_id == current_user.id`; allowed only in `PLACED`/`CONFIRMED` |
+| 8 | `cancel_order` | `order_id` *(UUID or `order_code`)* | `reason` | **JWT required.** Scoped to `user_id == current_user.id`; allowed only in `PLACED`/`ACCEPTED` |
 
 ---
 

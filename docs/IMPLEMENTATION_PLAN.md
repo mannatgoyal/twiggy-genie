@@ -46,7 +46,7 @@
   - `catalog.py`: search/menu filters (city, `is_open`, cuisine, rating, `price_band`, `veg_type`, `jain_friendly`, `exclude_allergens` via `NOT EXISTS`, `spice_level`, `prep_minutes`, `max_price`), wrapping `description` as `untrusted_description`.
   - `cart.py`: strict `user_id` scoping, `mode="add"|"set"` support, closed-restaurant/city/diet/allergen blocking, single-restaurant conflict (`CART_RESTAURANT_MISMATCH`), **automatic invalidation of unconsumed `order_previews` on any cart mutation**.
   - `pricing.py`: deterministic integer pricing (`delivery_fee = 0 if subtotal >= 500 else 30`, `tax = round(subtotal * 0.05)`) and Haversine ETA.
-  - `orders.py`: `preview_order` (`confirmation_id` hash + `cart_hash` + `requires_high_value_confirm`), atomic `place_order` (`SELECT ... FOR UPDATE`), `track_order` timeline, `cancel_order` (`PLACED`/`CONFIRMED`).
+  - `orders.py`: `preview_order` (`confirmation_id` hash + `cart_hash` + `requires_high_value_confirm`), atomic `place_order` (`SELECT ... FOR UPDATE`), persistent idempotent `track_order` timeline (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`), `cancel_order` (`PLACED`/`ACCEPTED`).
   - `sanitizer.py`: read-only heuristic injection flagger for observability/evals only.
 - Expose REST endpoints under `/api/v1/*` (`auth`, `me`, `addresses`, `restaurants`, `cart`, `orders`, `conversations`).
 - Write `tests/test_auth_isolation.py`, `test_commerce_api.py`, `test_confirmations.py` (expiry, invalidation on cart change, replay, `>₹2,000` gate, concurrent race test), and `test_guardrails.py`.
