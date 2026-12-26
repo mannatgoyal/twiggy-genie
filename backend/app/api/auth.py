@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import get_db
 from app.schemas.auth import LoginRequest, RegisterRequest
+from app.security.rate_limit import limit_login, limit_register
 from app.services import auth as auth_service
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
@@ -23,7 +24,7 @@ def _set_auth_cookie(response: Response, token: str, max_age: int) -> None:
     )
 
 
-@router.post("/register", status_code=201)
+@router.post("/register", status_code=201, dependencies=[Depends(limit_register)])
 def register(
     payload: RegisterRequest,
     response: Response,
@@ -43,7 +44,7 @@ def register(
     return {"ok": True, "data": result}
 
 
-@router.post("/login")
+@router.post("/login", dependencies=[Depends(limit_login)])
 def login(
     payload: LoginRequest,
     response: Response,
@@ -61,5 +62,10 @@ def login(
 @router.post("/logout")
 def logout(response: Response) -> dict:
     settings = get_settings()
-    response.delete_cookie(key=settings.auth_cookie_name)
+    response.delete_cookie(
+        key=settings.auth_cookie_name,
+        httponly=True,
+        samesite="lax",
+        secure=settings.auth_cookie_secure,
+    )
     return {"ok": True, "data": {"logged_out": True}}

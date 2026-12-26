@@ -48,14 +48,18 @@ class OllamaProvider(LLMProvider):
         model: str,
         timeout_seconds: int = 15,
         disable_thinking: bool = True,
+        trust_env: bool = False,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.disable_thinking = disable_thinking
         self._owns_client = client is None
+        # Default trust_env=False so loopback Ollama (127.0.0.1/localhost) is
+        # never intercepted by system HTTP(S)_PROXY variables.
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(float(timeout_seconds)),
+            trust_env=trust_env,
         )
 
     async def generate_json(
@@ -133,6 +137,7 @@ class OpenAICompatProvider(LLMProvider):
         api_key: str,
         model: str,
         timeout_seconds: int = 15,
+        trust_env: bool = True,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         if not api_key.strip():
@@ -151,6 +156,7 @@ class OpenAICompatProvider(LLMProvider):
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(float(timeout_seconds)),
+            trust_env=trust_env,
         )
 
     async def generate_json(
@@ -230,6 +236,7 @@ def build_llm_provider(settings: Settings | None = None) -> LLMProvider:
             base_url=cfg.llm_base_url,
             model=cfg.llm_model,
             timeout_seconds=cfg.llm_timeout_seconds,
+            trust_env=cfg.llm_trust_env,
         )
     if cfg.llm_provider == "openai_compat":
         return OpenAICompatProvider(
@@ -237,6 +244,7 @@ def build_llm_provider(settings: Settings | None = None) -> LLMProvider:
             api_key=cfg.llm_api_key,
             model=cfg.llm_model,
             timeout_seconds=cfg.llm_timeout_seconds,
+            trust_env=cfg.llm_trust_env,
         )
     raise LLMProviderError(
         "LLM_PROVIDER_NOT_IMPLEMENTED",

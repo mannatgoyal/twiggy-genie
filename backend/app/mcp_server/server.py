@@ -39,6 +39,7 @@ from app.agent.router import (
     ViewCartArgs,
     validate_tool_args,
 )
+from app.config import get_settings
 from app.db import get_session_factory
 from app.errors import AppError
 from app.mcp_server.auth import MCPBearerAuthASGIApp
@@ -245,10 +246,11 @@ class StrictTwiggyMCP(FastMCP):
 
 def create_mcp_server() -> tuple[StrictTwiggyMCP, MCPBearerAuthASGIApp]:
     """Create a fresh FastMCP server and JWT-protected ASGI app for `/mcp`."""
+    settings = get_settings()
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", "testserver"],
-        allowed_origins=["http://127.0.0.1:*", "http://localhost:*"],
+        allowed_hosts=settings.parse_mcp_allowed_hosts(),
+        allowed_origins=settings.parse_mcp_allowed_origins(),
     )
     server = StrictTwiggyMCP(
         name="Twiggy Genie MCP",

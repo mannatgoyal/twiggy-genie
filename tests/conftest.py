@@ -15,8 +15,16 @@ from app.db import dispose_engine, get_session_factory
 from app.main import create_app
 from app.models.commerce import Cart, CartItem, Order, OrderItem, OrderPreview, OrderStatusEvent
 from app.models.users import User, UserAddress, user_allergens
+from app.security.rate_limit import reset_rate_limits
 
 TEST_JWT_SECRET = "test-only-jwt-secret-key-at-least-32-bytes-long"
+
+
+@pytest.fixture(autouse=True)
+def _reset_auth_rate_limits() -> Generator[None, None, None]:
+    reset_rate_limits()
+    yield
+    reset_rate_limits()
 
 
 def cleanup_users_by_id(user_ids: list[uuid.UUID]) -> None:
