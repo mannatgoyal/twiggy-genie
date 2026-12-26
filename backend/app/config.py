@@ -31,10 +31,21 @@ class Settings(BaseSettings):
     )
     db_connect_timeout_seconds: int = Field(default=3, ge=1, le=30)
 
-    # Reserved for upcoming phases (no auth or LLM calls are active in Phase 0).
+    # Security & commerce configuration
     jwt_secret: str = ""
+    jwt_algorithm: str = "HS256"
+    jwt_access_token_expire_minutes: int = Field(default=1440, ge=1, le=10080)
+    auth_cookie_name: str = "twiggy_access_token"
+    auth_cookie_secure: bool = False
     confirmation_ttl_seconds: int = Field(default=300, ge=30, le=3600)
     high_value_threshold_inr: int = Field(default=2000, ge=1)
+
+    def require_jwt_secret(self) -> str:
+        """Return configured JWT signing secret or fail closed if missing."""
+        secret = self.jwt_secret.strip()
+        if not secret:
+            raise RuntimeError("JWT_SECRET is not configured. Set a strong secret in .env.")
+        return secret
 
     llm_provider: Literal["ollama", "openai_compat", "gemini"] = "ollama"
     llm_base_url: str = "http://127.0.0.1:11434"

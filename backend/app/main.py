@@ -3,11 +3,13 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.api import addresses, auth, cart, orders, profile, restaurants
 from app.config import get_settings
 from app.db import check_database_connection, dispose_engine
+from app.errors import AppError
 
 
 @asynccontextmanager
@@ -27,6 +29,10 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+
+    @app.exception_handler(AppError)
+    async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
 
     @app.get("/health", tags=["system"])
     def health_check() -> JSONResponse:
@@ -51,6 +57,13 @@ def create_app() -> FastAPI:
                 "environment": settings.app_env,
             },
         )
+
+    app.include_router(auth.router)
+    app.include_router(profile.router)
+    app.include_router(addresses.router)
+    app.include_router(restaurants.router)
+    app.include_router(cart.router)
+    app.include_router(orders.router)
 
     return app
 
