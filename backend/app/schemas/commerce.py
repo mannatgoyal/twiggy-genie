@@ -41,3 +41,13 @@ class CancelOrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str | None = Field(default=None, max_length=300)
+
+
+class SwapCartItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    old_dish_id: str = Field(pattern=r"^D\d{4}$")
+    new_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
+    replacement_query: str | None = Field(default=None, max_length=120)
+    less_spicy: bool = False
+    max_spice: int | None = Field(default=None, ge=0, le=5)

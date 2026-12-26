@@ -61,10 +61,15 @@ def render_search_restaurants(data: dict[str, Any]) -> str:
     lines = [f"Found {len(restaurants)} matching restaurant(s) in {city}{filter_note}:"]
     for rest in restaurants:
         status = "Open" if rest.get("is_open") else "Closed"
+        eta_note = (
+            f", ~{rest['estimated_eta_minutes']} min ETA"
+            if rest.get("estimated_eta_minutes") is not None
+            else ""
+        )
         flag_note = " [merchant text flagged & ignored]" if rest.get("description_flagged") else ""
         lines.append(
             f"- {rest['id']} {rest['name']} — {rest['cuisine']}, "
-            f"{rest['rating']}★, band {rest['price_band']}, {status} ({rest['open_hours']}){flag_note}"
+            f"{rest['rating']}★, band {rest['price_band']}, {status} ({rest['open_hours']}){eta_note}{flag_note}"
         )
     lines.append("Tell me a restaurant ID (e.g., R001) to view its menu.")
     return "\n".join(lines)
@@ -167,6 +172,29 @@ def render_order(data: dict[str, Any], *, heading: str) -> str:
     return "\n".join(lines)
 
 
+def render_swap(data: dict[str, Any]) -> str:
+    old = data.get("swapped_from") or {}
+    new = data.get("swapped_to") or {}
+    qty = data.get("quantity", 1)
+    cart_data = data.get("cart") or {}
+    return (
+        f"Swapped {old.get('name')} ({old.get('dish_id')}, spice {old.get('spice_level')}/5) "
+        f"→ {new.get('name')} ({new.get('dish_id')}, spice {new.get('spice_level')}/5, "
+        f"₹{new.get('price')}, {new.get('rating')}★) × {qty}.\n"
+        + render_cart(cart_data)
+    )
+
+
+def _format_ambiguous_swap(details: dict[str, Any]) -> str:
+    candidates = details.get("candidates") or []
+    lines = ["Multiple equally suitable replacements match your request. Which dish ID would you like?"]
+    for c in candidates:
+        lines.append(
+            f"- {c['dish_id']} {c['name']} — ₹{c['price']}, spice {c['spice_level']}/5, {c['rating']}★"
+        )
+    return "\n".join(lines)
+
+
 def generate_response_text(
     decision: RoutingDecision,
     tool_results: list[dict[str, Any]],
@@ -177,6 +205,12 @@ def generate_response_text(
 ) -> str:
     """Build a deterministic, grounded natural-language response."""
     if error_code is not None:
+        if error_code == "AMBIGUOUS_SWAP_REPLACEMENT":
+            for tr in reversed(tool_results):
+                env = tr.get("response") or {}
+                err = env.get("error") or {}
+                if err.get("code") == "AMBIGUOUS_SWAP_REPLACEMENT":
+                    return _format_ambiguous_swap(err.get("details") or {})
         return _format_error(error_code, error_message or "Request failed.")
 
     if order_result is not None:
@@ -194,7 +228,11 @@ def generate_response_text(
         env = tr["response"]
         if not env.get("ok"):
             err = env.get("error") or {}
-            parts.append(_format_error(str(err.get("code", "ERROR")), str(err.get("message", "Error."))))
+            code = str(err.get("code", "ERROR"))
+            if code == "AMBIGUOUS_SWAP_REPLACEMENT":
+                parts.append(_format_ambiguous_swap(err.get("details") or {}))
+            else:
+                parts.append(_format_error(code, str(err.get("message", "Error."))))
             continue
         data = env.get("data") or {}
         if tool_name == "search_restaurants":
@@ -203,6 +241,8 @@ def generate_response_text(
             parts.append(render_get_menu(data))
         elif tool_name == "add_to_cart":
             parts.append("Cart updated.\n" + render_cart(data))
+        elif tool_name == "swap_cart_item":
+            parts.append(render_swap(data))
         elif tool_name == "view_cart":
             parts.append(render_cart(data))
         elif tool_name == "preview_order":

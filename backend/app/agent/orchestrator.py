@@ -180,6 +180,13 @@ def _apply_tool_context_updates(
             dish_id = (tr.get("arguments") or {}).get("dish_id")
             if dish_id:
                 updated = updated.model_copy(update={"last_referenced_dish_id": dish_id})
+        elif tool_name == "swap_cart_item":
+            updated = clear_preview_context(updated)
+            swapped_to = data.get("swapped_to") or {}
+            if swapped_to.get("dish_id"):
+                updated = updated.model_copy(
+                    update={"last_referenced_dish_id": swapped_to["dish_id"]}
+                )
         elif tool_name == "preview_order":
             if data.get("preview_id"):
                 updated = updated.model_copy(

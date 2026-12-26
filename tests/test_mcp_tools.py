@@ -34,6 +34,7 @@ EXPECTED_EIGHT_TOOLS = {
     "search_restaurants",
     "get_menu",
     "add_to_cart",
+    "swap_cart_item",
     "view_cart",
     "preview_order",
     "place_order",

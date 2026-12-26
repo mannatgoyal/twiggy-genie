@@ -25,6 +25,7 @@ def search_restaurants(
     exclude_allergen: list[str] | None = Query(default=None),
     max_price: int | None = Query(default=None, gt=0),
     max_prep_minutes: int | None = Query(default=None, gt=0),
+    max_eta_minutes: int | None = Query(default=None, gt=0, le=300),
     limit: int = Query(default=10, ge=1, le=30),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -42,6 +43,7 @@ def search_restaurants(
         exclude_allergens=exclude_allergen,
         max_price=max_price,
         max_prep_minutes=max_prep_minutes,
+        max_eta_minutes=max_eta_minutes,
         limit=limit,
     )
     return {"ok": True, "data": data}

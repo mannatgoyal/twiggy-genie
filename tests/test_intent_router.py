@@ -277,7 +277,7 @@ def test_order_wording_with_empty_cart_routes_to_discovery_not_preview():
     # Union of DB profile allergen ('dairy') and utterance allergen ('peanut')
     assert d.tool_calls[0].arguments["exclude_allergens"] == ["dairy", "peanut"]
     assert d.tool_calls[0].arguments["max_price"] == 300
-    assert d.tool_calls[0].arguments["max_prep_minutes"] == 20
+    assert d.tool_calls[0].arguments["max_eta_minutes"] == 30
 
 
 def test_ambiguous_missing_and_conflicting_selections():

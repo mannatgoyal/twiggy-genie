@@ -5,7 +5,11 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models.users import User
-from app.schemas.commerce import AddToCartRequest, UpdateCartItemRequest
+from app.schemas.commerce import (
+    AddToCartRequest,
+    SwapCartItemRequest,
+    UpdateCartItemRequest,
+)
 from app.security.deps import get_current_user
 from app.services import cart as cart_service
 
@@ -69,3 +73,21 @@ def clear_cart(
     db: Session = Depends(get_db),
 ) -> dict:
     return {"ok": True, "data": cart_service.clear_cart(db, current_user)}
+
+
+@router.post("/swap")
+def swap_cart_item(
+    payload: SwapCartItemRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    data = cart_service.swap_cart_item(
+        db,
+        current_user,
+        old_dish_id=payload.old_dish_id,
+        new_dish_id=payload.new_dish_id,
+        replacement_query=payload.replacement_query,
+        less_spicy=payload.less_spicy,
+        max_spice=payload.max_spice,
+    )
+    return {"ok": True, "data": data}

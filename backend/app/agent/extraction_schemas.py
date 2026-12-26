@@ -13,6 +13,7 @@ IntentType = Literal[
     "get_menu",
     "add_to_cart",
     "update_cart_quantity",
+    "swap_cart_item",
     "view_cart",
     "preview_order",
     "confirm_order",
@@ -135,6 +136,8 @@ class ExtractedEntities(BaseModel):
     cuisine: CuisineType | None = None
     dish_id: str | None = None
     dish_query: str | None = Field(default=None, max_length=120)
+    replacement_dish_id: str | None = None
+    replacement_query: str | None = Field(default=None, max_length=120)
     order_id: str | None = Field(default=None, max_length=64)
     reference_type: ReferenceType = "none"
 
@@ -152,7 +155,7 @@ class ExtractedEntities(BaseModel):
             raise ValueError(f"Invalid restaurant_id format: {value!r} (expected e.g. R001)")
         return cleaned
 
-    @field_validator("dish_id", mode="before")
+    @field_validator("dish_id", "replacement_dish_id", mode="before")
     @classmethod
     def normalize_dish_id(cls, value: Any) -> str | None:
         if value is None:
@@ -180,7 +183,7 @@ class ExtractedEntities(BaseModel):
             raise ValueError(f"Unsupported cuisine: {value!r}")
         return _CUISINE_MAP[cleaned]
 
-    @field_validator("restaurant_name", "dish_query", "order_id", mode="before")
+    @field_validator("restaurant_name", "dish_query", "replacement_query", "order_id", mode="before")
     @classmethod
     def strip_optional_text(cls, value: Any) -> str | None:
         if value is None:
@@ -258,6 +261,7 @@ class ExtractionResult(BaseModel):
     allergens: list[AllergenType] = Field(default_factory=list)
     budget: BudgetConstraint = Field(default_factory=BudgetConstraint)
     spice_preference: SpiceType | None = None
+    less_spicy: bool = False
     delivery_time_constraints: DeliveryTimeConstraint = Field(
         default_factory=DeliveryTimeConstraint
     )

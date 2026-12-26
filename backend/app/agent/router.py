@@ -17,12 +17,13 @@ from app.agent.extractor import ExtractionOutcome
 from app.services.pricing import normalize_allergens, stricter_diet
 from app.services.sanitizer import inspect_untrusted_text
 
-# Exact 8 approved MCP tools (no extra mutating tools).
+# Exact 9 approved MCP tools (`swap_cart_item` added in Phase C for atomic cart swap).
 ALLOWED_MCP_TOOLS: frozenset[str] = frozenset(
     {
         "search_restaurants",
         "get_menu",
         "add_to_cart",
+        "swap_cart_item",
         "view_cart",
         "preview_order",
         "place_order",
@@ -47,6 +48,7 @@ _EXPLICIT_HIGH_VALUE_RE = re.compile(
     r"(high[\s-]?value|above\s+2000|over\s+2000|yes,?\s*i\s+confirm|i\s+confirm\s+this\s+order)",
     re.IGNORECASE,
 )
+_LESS_SPICY_RE = re.compile(r"\b(less\s+spicy|not\s+as\s+spicy|milder|mild\s+version)\b", re.I)
 _EXPLICIT_PREVIEW_RE = re.compile(
     r"\b(preview|checkout|check\s*out|place\s+(my|the)\s+order|ready\s+to\s+order|order\s+summary)\b",
     re.IGNORECASE,
@@ -82,6 +84,7 @@ class SearchRestaurantsArgs(BaseModel):
     exclude_allergens: list[str] = Field(default_factory=list)
     max_price: int | None = Field(default=None, gt=0)
     max_prep_minutes: int | None = Field(default=None, gt=0)
+    max_eta_minutes: int | None = Field(default=None, gt=0, le=300)
     limit: int = Field(default=10, ge=1, le=30)
 
 
@@ -166,10 +169,23 @@ class CancelOrderArgs(BaseModel):
     reason: str | None = Field(default=None, max_length=300)
 
 
+class SwapCartItemArgs(BaseModel):
+    """MCP `swap_cart_item` arguments for atomic single-restaurant cart item swap."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    old_dish_id: str = Field(pattern=r"^D\d{4}$")
+    new_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
+    replacement_query: str | None = Field(default=None, max_length=120)
+    less_spicy: bool = False
+    max_spice: int | None = Field(default=None, ge=0, le=5)
+
+
 _TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "search_restaurants": SearchRestaurantsArgs,
     "get_menu": GetMenuArgs,
     "add_to_cart": AddToCartArgs,
+    "swap_cart_item": SwapCartItemArgs,
     "view_cart": ViewCartArgs,
     "preview_order": PreviewOrderArgs,
     "place_order": PlaceOrderArgs,
@@ -195,6 +211,7 @@ class ToolCallSpec(BaseModel):
         "search_restaurants",
         "get_menu",
         "add_to_cart",
+        "swap_cart_item",
         "view_cart",
         "preview_order",
         "place_order",
@@ -221,6 +238,7 @@ class FusedConstraints(BaseModel):
     min_spice: int | None = None
     max_spice: int | None = None
     max_prep_minutes: int | None = None
+    max_eta_minutes: int | None = None
 
 
 class RoutingDecision(BaseModel):
@@ -268,8 +286,9 @@ def fuse_constraints(
         max_spice = 5
 
     max_prep: int | None = None
-    if extraction.delivery_time_constraints.max_total_minutes is not None:
-        max_prep = max(1, extraction.delivery_time_constraints.max_total_minutes - TRAVEL_BUFFER_MINUTES)
+    max_eta: int | None = extraction.delivery_time_constraints.max_total_minutes
+    if max_eta is not None:
+        max_prep = max(1, max_eta - TRAVEL_BUFFER_MINUTES)
 
     return FusedConstraints(
         city=profile.city,
@@ -283,6 +302,7 @@ def fuse_constraints(
         min_spice=min_spice,
         max_spice=max_spice,
         max_prep_minutes=max_prep,
+        max_eta_minutes=max_eta,
     )
 
 
@@ -350,7 +370,9 @@ def _build_search_args(
     max_price = fused.max_item_price or fused.max_total
     if max_price is not None:
         args["max_price"] = max_price
-    if fused.max_prep_minutes is not None:
+    if fused.max_eta_minutes is not None:
+        args["max_eta_minutes"] = fused.max_eta_minutes
+    elif fused.max_prep_minutes is not None:
         args["max_prep_minutes"] = fused.max_prep_minutes
     return args
 
@@ -380,7 +402,9 @@ def _build_menu_args(
         args["min_spice"] = fused.min_spice
     if fused.max_spice is not None:
         args["max_spice"] = fused.max_spice
-    if fused.max_prep_minutes is not None:
+    if fused.max_eta_minutes is not None:
+        args["max_eta_minutes"] = fused.max_eta_minutes
+    elif fused.max_prep_minutes is not None:
         args["max_prep_minutes"] = fused.max_prep_minutes
     return args
 
@@ -643,6 +667,88 @@ def route_intent(
             ],
             fused_constraints=fused,
             context_updates={"last_referenced_dish_id": target_dish_id},
+        )
+
+    if intent == "swap_cart_item":
+        if cart.item_count == 0:
+            return RoutingDecision(
+                action_kind="clarify",
+                reason_code="EMPTY_CART",
+                message="Your cart is empty. Add an item before swapping it.",
+                fused_constraints=fused,
+            )
+
+        old_dish_id: str | None = None
+        if extraction.entities.dish_id:
+            if any(i.dish_id == extraction.entities.dish_id for i in cart.items):
+                old_dish_id = extraction.entities.dish_id
+            else:
+                return RoutingDecision(
+                    action_kind="clarify",
+                    reason_code="CART_ITEM_NOT_FOUND",
+                    message=(
+                        f"Dish {extraction.entities.dish_id} is not currently in your cart. "
+                        "Which cart item should I swap?"
+                    ),
+                    fused_constraints=fused,
+                )
+        elif extraction.entities.dish_query:
+            q_norm = extraction.entities.dish_query.strip().lower()
+            matches = [i for i in cart.items if q_norm in i.name.lower()]
+            if len(matches) == 1:
+                old_dish_id = matches[0].dish_id
+            elif len(matches) > 1:
+                options = ", ".join(f"{i.name} ({i.dish_id})" for i in matches)
+                return RoutingDecision(
+                    action_kind="clarify",
+                    reason_code="AMBIGUOUS_CART_ITEM",
+                    message=(
+                        f"Multiple cart items match '{extraction.entities.dish_query}' ({options}). "
+                        "Which dish ID should I swap?"
+                    ),
+                    fused_constraints=fused,
+                )
+            else:
+                options = ", ".join(f"{i.name} ({i.dish_id})" for i in cart.items)
+                return RoutingDecision(
+                    action_kind="clarify",
+                    reason_code="CART_ITEM_NOT_FOUND",
+                    message=(
+                        f"No item in your cart matches '{extraction.entities.dish_query}'. "
+                        f"Current cart items: {options}."
+                    ),
+                    fused_constraints=fused,
+                )
+        elif cart.distinct_dish_count == 1:
+            old_dish_id = cart.items[0].dish_id
+        else:
+            options = ", ".join(f"{i.name} ({i.dish_id})" for i in cart.items)
+            return RoutingDecision(
+                action_kind="clarify",
+                reason_code="AMBIGUOUS_CART_ITEM",
+                message=f"Your cart has multiple items ({options}). Which dish should I swap?",
+                fused_constraints=fused,
+            )
+
+        wants_less_spicy = bool(
+            extraction.less_spicy or _LESS_SPICY_RE.search(raw_user_message)
+        )
+        swap_args: dict[str, Any] = {
+            "old_dish_id": old_dish_id,
+            "less_spicy": wants_less_spicy,
+        }
+        if extraction.entities.replacement_dish_id:
+            swap_args["new_dish_id"] = extraction.entities.replacement_dish_id
+        if extraction.entities.replacement_query:
+            swap_args["replacement_query"] = extraction.entities.replacement_query
+        if fused.max_spice is not None and not wants_less_spicy:
+            swap_args["max_spice"] = fused.max_spice
+
+        return RoutingDecision(
+            action_kind="tool_calls",
+            reason_code="SWAP_CART_ITEM",
+            tool_calls=[_tool_spec("swap_cart_item", swap_args)],
+            fused_constraints=fused,
         )
 
     if intent == "view_cart":

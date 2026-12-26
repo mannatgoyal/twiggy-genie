@@ -301,3 +301,275 @@ def clear_cart(db: Session, user: User) -> dict[str, Any]:
     invalidate_pending_previews(db, cart.id)
     db.commit()
     return _load_cart_view(db, user, cart)
+
+
+def swap_cart_item(
+    db: Session,
+    user: User,
+    *,
+    old_dish_id: str,
+    new_dish_id: str | None = None,
+    replacement_query: str | None = None,
+    less_spicy: bool = False,
+    max_spice: int | None = None,
+) -> dict[str, Any]:
+    """Atomically replace an existing cart item with an eligible menu dish.
+
+    Enforces open restaurant, user city, diet/allergens (fail closed), and
+    lower-spice / max-spice constraints. Never mutates cart or previews if
+    no replacement qualifies or if multiple equally suitable replacements tie.
+    """
+    if max_spice is not None and not (0 <= max_spice <= 5):
+        raise AppError(
+            code="INVALID_SPICE_LEVEL",
+            message="max_spice must be between 0 and 5.",
+            status_code=400,
+        )
+
+    cart = get_or_create_cart(db, user, for_update=True)
+    old_item = db.scalar(
+        select(CartItem)
+        .where(CartItem.cart_id == cart.id, CartItem.dish_id == old_dish_id.strip())
+        .with_for_update()
+    )
+    if old_item is None:
+        raise AppError(
+            code="CART_ITEM_NOT_FOUND",
+            message=f"Dish {old_dish_id!r} is not currently in your cart.",
+            status_code=404,
+        )
+
+    old_dish = db.scalar(
+        select(Dish)
+        .options(selectinload(Dish.allergens))
+        .where(Dish.id == old_item.dish_id)
+    )
+    if old_dish is None:
+        raise AppError(
+            code="DISH_NOT_FOUND",
+            message=f"Dish {old_item.dish_id!r} was not found.",
+            status_code=404,
+        )
+
+    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == old_dish.restaurant_id))
+    if restaurant is None:
+        raise AppError(
+            code="RESTAURANT_NOT_FOUND",
+            message=f"Restaurant {old_dish.restaurant_id!r} was not found.",
+            status_code=404,
+        )
+    if not restaurant.is_open:
+        raise AppError(
+            code="RESTAURANT_CLOSED",
+            message=f"Restaurant '{restaurant.name}' ({restaurant.id}) is currently closed.",
+            status_code=409,
+            details={"restaurant_id": restaurant.id},
+        )
+    if restaurant.city.lower() != user.city.lower():
+        raise AppError(
+            code="CITY_MISMATCH",
+            message=(
+                f"Restaurant '{restaurant.name}' is in {restaurant.city}, "
+                f"which does not match your city ({user.city})."
+            ),
+            status_code=409,
+            details={"restaurant_city": restaurant.city, "user_city": user.city},
+        )
+
+    user_allergens = {a.code for a in user.allergens}
+
+    if new_dish_id is not None:
+        target_id = new_dish_id.strip()
+        if target_id == old_dish.id:
+            raise AppError(
+                code="INVALID_SWAP_TARGET",
+                message="Replacement dish must be different from the dish being replaced.",
+                status_code=400,
+            )
+        target_dish = db.scalar(
+            select(Dish)
+            .options(selectinload(Dish.allergens))
+            .where(Dish.id == target_id)
+        )
+        if target_dish is None:
+            raise AppError(
+                code="DISH_NOT_FOUND",
+                message=f"Dish {target_id!r} was not found.",
+                status_code=404,
+            )
+        if target_dish.restaurant_id != restaurant.id:
+            raise AppError(
+                code="CART_RESTAURANT_MISMATCH",
+                message=(
+                    f"Replacement dish {target_dish.id} belongs to {target_dish.restaurant_id}, "
+                    f"not your cart restaurant {restaurant.id}."
+                ),
+                status_code=409,
+                details={
+                    "current_restaurant_id": restaurant.id,
+                    "requested_restaurant_id": target_dish.restaurant_id,
+                },
+            )
+        target_allergens = {a.code for a in target_dish.allergens}
+        validate_dish_safety(
+            dish_id=target_dish.id,
+            dish_name=target_dish.name,
+            veg_type=target_dish.veg_type,
+            jain_friendly=target_dish.jain_friendly,
+            dish_allergen_codes=target_allergens,
+            required_diet=user.diet,
+            excluded_allergens=user_allergens,
+        )
+        if less_spicy and target_dish.spice_level >= old_dish.spice_level:
+            raise AppError(
+                code="SWAP_NOT_LESS_SPICY",
+                message=(
+                    f"'{target_dish.name}' ({target_dish.id}, spice {target_dish.spice_level}/5) "
+                    f"is not less spicy than '{old_dish.name}' ({old_dish.id}, spice {old_dish.spice_level}/5)."
+                ),
+                status_code=409,
+            )
+        if max_spice is not None and target_dish.spice_level > max_spice:
+            raise AppError(
+                code="SWAP_SPICE_EXCEEDED",
+                message=(
+                    f"'{target_dish.name}' ({target_dish.id}) has spice {target_dish.spice_level}/5, "
+                    f"above max_spice {max_spice}/5."
+                ),
+                status_code=409,
+            )
+        chosen = target_dish
+    else:
+        # Discover eligible replacements strictly from the authoritative menu.
+        menu_dishes = db.scalars(
+            select(Dish)
+            .options(selectinload(Dish.allergens))
+            .where(Dish.restaurant_id == restaurant.id, Dish.id != old_dish.id)
+        ).all()
+        query_norm = replacement_query.strip().lower() if replacement_query else None
+        eligible: list[Dish] = []
+        for candidate in menu_dishes:
+            if query_norm and query_norm not in candidate.name.lower():
+                continue
+            if less_spicy and candidate.spice_level >= old_dish.spice_level:
+                continue
+            if max_spice is not None and candidate.spice_level > max_spice:
+                continue
+            try:
+                validate_dish_safety(
+                    dish_id=candidate.id,
+                    dish_name=candidate.name,
+                    veg_type=candidate.veg_type,
+                    jain_friendly=candidate.jain_friendly,
+                    dish_allergen_codes={a.code for a in candidate.allergens},
+                    required_diet=user.diet,
+                    excluded_allergens=user_allergens,
+                )
+            except AppError:
+                continue
+            eligible.append(candidate)
+
+        if not eligible:
+            reason = (
+                f"less spicy than '{old_dish.name}' ({old_dish.id}, spice {old_dish.spice_level}/5)"
+                if less_spicy
+                else "matching your request"
+            )
+            raise AppError(
+                code="NO_SWAP_REPLACEMENT",
+                message=(
+                    f"No eligible safe replacement found on {restaurant.name}'s ({restaurant.id}) "
+                    f"menu {reason}."
+                ),
+                status_code=409,
+                details={"old_dish_id": old_dish.id, "restaurant_id": restaurant.id},
+            )
+
+        # Rank by rating DESC, then spice ASC (when less spicy requested), then closest price.
+        eligible.sort(
+            key=lambda d: (
+                -round(float(d.rating), 1),
+                d.spice_level if less_spicy else 0,
+                abs(d.price - old_dish.price),
+                d.id,
+            )
+        )
+        top = eligible[0]
+        top_key = (
+            round(float(top.rating), 1),
+            top.spice_level if less_spicy else 0,
+        )
+        tied = [
+            d
+            for d in eligible
+            if (round(float(d.rating), 1), d.spice_level if less_spicy else 0) == top_key
+        ]
+        if len(tied) > 1:
+            candidates_out = [
+                {
+                    "dish_id": d.id,
+                    "name": d.name,
+                    "price": d.price,
+                    "spice_level": d.spice_level,
+                    "rating": float(d.rating),
+                }
+                for d in tied[:5]
+            ]
+            raise AppError(
+                code="AMBIGUOUS_SWAP_REPLACEMENT",
+                message=(
+                    f"Found {len(tied)} equally suitable replacement dishes for "
+                    f"'{old_dish.name}' ({old_dish.id}). Please specify which dish ID to swap in."
+                ),
+                status_code=409,
+                details={"old_dish_id": old_dish.id, "candidates": candidates_out},
+            )
+        chosen = top
+
+    old_qty = old_item.quantity
+    existing_target = db.scalar(
+        select(CartItem)
+        .where(CartItem.cart_id == cart.id, CartItem.dish_id == chosen.id)
+        .with_for_update()
+    )
+    if existing_target is not None:
+        combined_qty = existing_target.quantity + old_qty
+        if combined_qty > MAX_QUANTITY:
+            raise AppError(
+                code="INVALID_QUANTITY",
+                message=f"Swapping would exceed maximum quantity ({MAX_QUANTITY}) for {chosen.id}.",
+                status_code=400,
+                details={"current_quantity": existing_target.quantity, "max_quantity": MAX_QUANTITY},
+            )
+        db.delete(old_item)
+        existing_target.quantity = combined_qty
+    else:
+        db.delete(old_item)
+        db.flush()
+        db.add(CartItem(cart_id=cart.id, dish_id=chosen.id, quantity=old_qty))
+
+    invalidated_count = invalidate_pending_previews(db, cart.id)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "cart": _load_cart_view(db, user, cart),
+        "swapped_from": {
+            "dish_id": old_dish.id,
+            "name": old_dish.name,
+            "spice_level": old_dish.spice_level,
+            "price": old_dish.price,
+        },
+        "swapped_to": {
+            "dish_id": chosen.id,
+            "name": chosen.name,
+            "spice_level": chosen.spice_level,
+            "price": chosen.price,
+            "rating": float(chosen.rating),
+        },
+        "quantity": old_qty,
+        "invalidated_previews": invalidated_count,
+    }
