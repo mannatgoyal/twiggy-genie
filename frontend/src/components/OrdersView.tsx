@@ -102,7 +102,7 @@ export function OrdersView({ refreshToken }: Props) {
                 </span>
               </div>
               <p className="mt-1 text-xs text-stone-600">
-                {o.restaurant_name} · ₹{o.total_amount}
+                {o.restaurant.name ?? o.restaurant.id} · ₹{o.total_amount}
               </p>
             </button>
           ))}
@@ -121,16 +121,35 @@ export function OrdersView({ refreshToken }: Props) {
                     {selected.order_code}
                   </h3>
                   <p className="text-xs text-stone-500">
-                    {selected.restaurant_name} ({selected.restaurant_id}) · Total ₹
+                    {selected.restaurant.name ?? selected.restaurant.id} ({selected.restaurant.id}
+                    {selected.restaurant.city ? ` · ${selected.restaurant.city}` : ""}) · Total ₹
                     {selected.total_amount}
                   </p>
+                  {selected.delivery_address && (
+                    <p className="mt-0.5 text-xs text-stone-500">
+                      Deliver to{" "}
+                      <strong>{selected.delivery_address.label ?? "Saved address"}</strong>
+                      {selected.delivery_address.address_line
+                        ? `: ${selected.delivery_address.address_line}`
+                        : ""}
+                      {selected.delivery_address.city
+                        ? `, ${selected.delivery_address.city}`
+                        : ""}
+                    </p>
+                  )}
                 </div>
                 <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${badge(selected.status)}`}>
                   {selected.status}
                 </span>
               </div>
 
-              {selected.items && selected.items.length > 0 && (
+              {selected.cancelled_reason && (
+                <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  Cancellation reason: {selected.cancelled_reason}
+                </p>
+              )}
+
+              {selected.items.length > 0 && (
                 <div>
                   <h4 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-stone-500">
                     Items Snapshot
@@ -139,7 +158,7 @@ export function OrdersView({ refreshToken }: Props) {
                     {selected.items.map((item) => (
                       <li key={item.dish_id} className="flex justify-between">
                         <span>
-                          {item.dish_name} × {item.quantity}{" "}
+                          {item.name} × {item.quantity}{" "}
                           <span className="font-mono text-[10px] text-stone-400">
                             ({item.dish_id})
                           </span>
@@ -148,19 +167,44 @@ export function OrdersView({ refreshToken }: Props) {
                       </li>
                     ))}
                   </ul>
+                  <dl className="mt-2 space-y-0.5 border-t border-stone-100 pt-2 text-xs text-stone-600">
+                    <div className="flex justify-between">
+                      <dt>Subtotal</dt>
+                      <dd>₹{selected.subtotal}</dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt>Delivery fee</dt>
+                      <dd>{selected.delivery_fee === 0 ? "Free" : `₹${selected.delivery_fee}`}</dd>
+                    </div>
+                    <div className="flex justify-between">
+                      <dt>Tax</dt>
+                      <dd>₹{selected.tax}</dd>
+                    </div>
+                    <div className="flex justify-between font-semibold text-stone-900">
+                      <dt>Total ({selected.payment_method})</dt>
+                      <dd>₹{selected.total_amount}</dd>
+                    </div>
+                  </dl>
                 </div>
               )}
 
-              {selected.events && selected.events.length > 0 && (
+              {selected.timeline.length > 0 && (
                 <div>
                   <h4 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-stone-500">
                     Timeline
                   </h4>
                   <ol className="space-y-1.5 text-xs text-stone-600">
-                    {selected.events.map((ev, idx) => (
-                      <li key={idx} className="flex items-center justify-between">
-                        <span className="font-semibold text-stone-800">{ev.status}</span>
-                        <span>{new Date(ev.created_at).toLocaleString()}</span>
+                    {selected.timeline.map((ev, idx) => (
+                      <li key={idx} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          <span className="font-semibold text-stone-800">{ev.status}</span>
+                          {ev.note ? <span className="text-stone-500"> — {ev.note}</span> : null}
+                        </span>
+                        <span>
+                          {ev.timestamp
+                            ? new Date(ev.timestamp).toLocaleString()
+                            : "Timestamp unavailable"}
+                        </span>
                       </li>
                     ))}
                   </ol>

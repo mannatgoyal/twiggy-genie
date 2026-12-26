@@ -51,11 +51,18 @@ export function ConfirmationCard({
             Explicit Confirmation Required
           </p>
           <h3 className="text-base font-semibold text-stone-900">
-            {preview.restaurant_name}{" "}
+            {preview.restaurant.name}{" "}
             <span className="text-xs font-normal text-stone-500">
-              ({preview.restaurant_id})
+              ({preview.restaurant.id}
+              {preview.restaurant.cuisine ? ` · ${preview.restaurant.cuisine}` : ""}
+              {preview.restaurant.city ? ` · ${preview.restaurant.city}` : ""})
             </span>
           </h3>
+          <p className="mt-0.5 text-xs text-stone-600">
+            Deliver to <strong>{preview.address.label}</strong>:{" "}
+            {preview.address.address_line}
+            {preview.address.city ? `, ${preview.address.city}` : ""}
+          </p>
         </div>
         <span
           className={`rounded-full px-2.5 py-1 text-xs font-medium ${
@@ -67,6 +74,19 @@ export function ConfirmationCard({
           {expired ? "Preview expired" : `Expires in ${mins}:${secs}`}
         </span>
       </div>
+
+      {preview.warnings.length > 0 && (
+        <ul className="mt-2.5 space-y-1">
+          {preview.warnings.map((w, idx) => (
+            <li
+              key={idx}
+              className="rounded-md border border-amber-300 bg-amber-100/80 px-2.5 py-1.5 text-xs font-medium text-amber-950"
+            >
+              {w}
+            </li>
+          ))}
+        </ul>
+      )}
 
       {preview.items && preview.items.length > 0 && (
         <ul className="mt-3 space-y-1 text-sm text-stone-700">

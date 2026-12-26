@@ -83,6 +83,183 @@ async function request<T>(
   return body.data as T;
 }
 
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function mismatch(label: string, detail: string): never {
+  throw new ApiError(502, "CONTRACT_MISMATCH", `Invalid ${label} response: ${detail}`);
+}
+
+function reqString(obj: Record<string, unknown>, key: string, label: string): string {
+  const v = obj[key];
+  if (typeof v !== "string") mismatch(label, `expected string '${key}'`);
+  return v;
+}
+
+function optString(obj: Record<string, unknown>, key: string): string | null {
+  const v = obj[key];
+  return typeof v === "string" ? v : null;
+}
+
+function reqNumber(obj: Record<string, unknown>, key: string, label: string): number {
+  const v = obj[key];
+  if (typeof v !== "number" || Number.isNaN(v)) mismatch(label, `expected number '${key}'`);
+  return v;
+}
+
+function reqBool(obj: Record<string, unknown>, key: string, label: string): boolean {
+  const v = obj[key];
+  if (typeof v !== "boolean") mismatch(label, `expected boolean '${key}'`);
+  return v;
+}
+
+export function validateCartView(raw: unknown): CartView {
+  if (!isRecord(raw)) mismatch("cart", "expected object");
+  if (!Array.isArray(raw.items)) mismatch("cart", "expected array 'items'");
+  const items = raw.items.map((entry, idx) => {
+    if (!isRecord(entry)) mismatch(`cart.items[${idx}]`, "expected object");
+    return {
+      dish_id: reqString(entry, "dish_id", `cart.items[${idx}]`),
+      name: reqString(entry, "name", `cart.items[${idx}]`),
+      veg_type: typeof entry.veg_type === "string" ? entry.veg_type : "veg",
+      jain_friendly: Boolean(entry.jain_friendly),
+      spice_level: typeof entry.spice_level === "number" ? entry.spice_level : undefined,
+      allergens: Array.isArray(entry.allergens)
+        ? entry.allergens.filter((a): a is string => typeof a === "string")
+        : [],
+      unit_price: reqNumber(entry, "unit_price", `cart.items[${idx}]`),
+      prep_minutes: typeof entry.prep_minutes === "number" ? entry.prep_minutes : 0,
+      quantity: reqNumber(entry, "quantity", `cart.items[${idx}]`),
+      line_total: reqNumber(entry, "line_total", `cart.items[${idx}]`),
+    };
+  });
+  return {
+    cart_id: reqString(raw, "cart_id", "cart"),
+    restaurant_id: optString(raw, "restaurant_id"),
+    restaurant_name: optString(raw, "restaurant_name"),
+    is_open: typeof raw.is_open === "boolean" ? raw.is_open : null,
+    items,
+    item_count: reqNumber(raw, "item_count", "cart"),
+    subtotal: reqNumber(raw, "subtotal", "cart"),
+    estimated_delivery_fee: reqNumber(raw, "estimated_delivery_fee", "cart"),
+    estimated_tax: reqNumber(raw, "estimated_tax", "cart"),
+    estimated_total: reqNumber(raw, "estimated_total", "cart"),
+    requires_high_value_confirm: reqBool(raw, "requires_high_value_confirm", "cart"),
+  };
+}
+
+export function validateOrderPreview(raw: unknown): OrderPreview {
+  if (!isRecord(raw)) mismatch("order_preview", "expected object");
+  if (!isRecord(raw.restaurant)) mismatch("order_preview", "expected object 'restaurant'");
+  if (!isRecord(raw.address)) mismatch("order_preview", "expected object 'address'");
+  if (!Array.isArray(raw.items)) mismatch("order_preview", "expected array 'items'");
+  const items = raw.items.map((entry, idx) => {
+    if (!isRecord(entry)) mismatch(`order_preview.items[${idx}]`, "expected object");
+    return {
+      dish_id: reqString(entry, "dish_id", `order_preview.items[${idx}]`),
+      name: reqString(entry, "name", `order_preview.items[${idx}]`),
+      unit_price: reqNumber(entry, "unit_price", `order_preview.items[${idx}]`),
+      quantity: reqNumber(entry, "quantity", `order_preview.items[${idx}]`),
+      line_total: reqNumber(entry, "line_total", `order_preview.items[${idx}]`),
+      prep_minutes: typeof entry.prep_minutes === "number" ? entry.prep_minutes : undefined,
+      veg_type: typeof entry.veg_type === "string" ? entry.veg_type : undefined,
+      jain_friendly: typeof entry.jain_friendly === "boolean" ? entry.jain_friendly : undefined,
+      allergens: Array.isArray(entry.allergens)
+        ? entry.allergens.filter((a): a is string => typeof a === "string")
+        : undefined,
+    };
+  });
+  return {
+    preview_id: reqString(raw, "preview_id", "order_preview"),
+    confirmation_id: reqString(raw, "confirmation_id", "order_preview"),
+    expires_at: reqString(raw, "expires_at", "order_preview"),
+    restaurant: {
+      id: reqString(raw.restaurant, "id", "order_preview.restaurant"),
+      name: reqString(raw.restaurant, "name", "order_preview.restaurant"),
+      city: typeof raw.restaurant.city === "string" ? raw.restaurant.city : "",
+      cuisine: typeof raw.restaurant.cuisine === "string" ? raw.restaurant.cuisine : "",
+    },
+    address: {
+      id: reqString(raw.address, "id", "order_preview.address"),
+      label: typeof raw.address.label === "string" ? raw.address.label : "Delivery",
+      address_line:
+        typeof raw.address.address_line === "string" ? raw.address.address_line : "",
+      city: typeof raw.address.city === "string" ? raw.address.city : "",
+    },
+    items,
+    subtotal: reqNumber(raw, "subtotal", "order_preview"),
+    delivery_fee: reqNumber(raw, "delivery_fee", "order_preview"),
+    tax: reqNumber(raw, "tax", "order_preview"),
+    total_amount: reqNumber(raw, "total_amount", "order_preview"),
+    max_prep_minutes: reqNumber(raw, "max_prep_minutes", "order_preview"),
+    travel_minutes: reqNumber(raw, "travel_minutes", "order_preview"),
+    eta_minutes: reqNumber(raw, "eta_minutes", "order_preview"),
+    requires_high_value_confirm: reqBool(raw, "requires_high_value_confirm", "order_preview"),
+    warnings: Array.isArray(raw.warnings)
+      ? raw.warnings.filter((w): w is string => typeof w === "string")
+      : [],
+  };
+}
+
+export function validateOrderSummary(raw: unknown): OrderSummary {
+  if (!isRecord(raw)) mismatch("order", "expected object");
+  if (!isRecord(raw.restaurant)) mismatch("order", "expected object 'restaurant'");
+  const addrRaw = isRecord(raw.delivery_address) ? raw.delivery_address : null;
+  const items = Array.isArray(raw.items)
+    ? raw.items.map((entry, idx) => {
+        if (!isRecord(entry)) mismatch(`order.items[${idx}]`, "expected object");
+        return {
+          dish_id: reqString(entry, "dish_id", `order.items[${idx}]`),
+          name: reqString(entry, "name", `order.items[${idx}]`),
+          unit_price: reqNumber(entry, "unit_price", `order.items[${idx}]`),
+          quantity: reqNumber(entry, "quantity", `order.items[${idx}]`),
+          line_total: reqNumber(entry, "line_total", `order.items[${idx}]`),
+        };
+      })
+    : [];
+  const timeline = Array.isArray(raw.timeline)
+    ? raw.timeline
+        .filter(isRecord)
+        .map((ev) => ({
+          status: typeof ev.status === "string" ? ev.status : "UNKNOWN",
+          note: optString(ev, "note"),
+          timestamp: optString(ev, "timestamp"),
+        }))
+    : [];
+  return {
+    order_id: reqString(raw, "order_id", "order"),
+    order_code: reqString(raw, "order_code", "order"),
+    status: reqString(raw, "status", "order"),
+    restaurant: {
+      id: reqString(raw.restaurant, "id", "order.restaurant"),
+      name: optString(raw.restaurant, "name"),
+      city: optString(raw.restaurant, "city"),
+    },
+    delivery_address: addrRaw
+      ? {
+          label: optString(addrRaw, "label"),
+          address_line: optString(addrRaw, "address_line"),
+          city: optString(addrRaw, "city"),
+          lat: typeof addrRaw.lat === "number" ? addrRaw.lat : null,
+          lng: typeof addrRaw.lng === "number" ? addrRaw.lng : null,
+        }
+      : null,
+    items,
+    subtotal: reqNumber(raw, "subtotal", "order"),
+    delivery_fee: reqNumber(raw, "delivery_fee", "order"),
+    tax: reqNumber(raw, "tax", "order"),
+    total_amount: reqNumber(raw, "total_amount", "order"),
+    eta_minutes: typeof raw.eta_minutes === "number" ? raw.eta_minutes : 0,
+    payment_method: typeof raw.payment_method === "string" ? raw.payment_method : "COD",
+    cancelled_reason: optString(raw, "cancelled_reason"),
+    placed_at: optString(raw, "placed_at"),
+    timeline,
+    history_sync_warning:
+      typeof raw.history_sync_warning === "string" ? raw.history_sync_warning : undefined,
+  };
+}
+
 export const api = {
   // Auth
   async register(payload: {
@@ -204,49 +381,68 @@ export const api = {
   },
 
   // Cart
-  getCart: () => request<CartView>("/api/v1/cart"),
-  addToCart: (payload: {
+  getCart: async () => validateCartView(await request<unknown>("/api/v1/cart")),
+  addToCart: async (payload: {
     dish_id: string;
     quantity: number;
     mode?: "add" | "set";
     clear_if_different_restaurant?: boolean;
   }) =>
-    request<CartView>("/api/v1/cart/items", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  updateCartItem: (dishId: string, quantity: number) =>
-    request<CartView>(`/api/v1/cart/items/${dishId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ quantity }),
-    }),
-  removeCartItem: (dishId: string) =>
-    request<CartView>(`/api/v1/cart/items/${dishId}`, { method: "DELETE" }),
-  clearCart: () => request<CartView>("/api/v1/cart", { method: "DELETE" }),
+    validateCartView(
+      await request<unknown>("/api/v1/cart/items", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+    ),
+  updateCartItem: async (dishId: string, quantity: number) =>
+    validateCartView(
+      await request<unknown>(`/api/v1/cart/items/${dishId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ quantity }),
+      })
+    ),
+  removeCartItem: async (dishId: string) =>
+    validateCartView(
+      await request<unknown>(`/api/v1/cart/items/${dishId}`, { method: "DELETE" })
+    ),
+  clearCart: async () =>
+    validateCartView(await request<unknown>("/api/v1/cart", { method: "DELETE" })),
 
   // Orders
-  previewOrder: (addressId?: string | null) =>
-    request<OrderPreview>("/api/v1/orders/preview", {
-      method: "POST",
-      body: JSON.stringify(addressId ? { address_id: addressId } : {}),
-    }),
-  placeOrder: (payload: {
+  previewOrder: async (addressId?: string | null) =>
+    validateOrderPreview(
+      await request<unknown>("/api/v1/orders/preview", {
+        method: "POST",
+        body: JSON.stringify(addressId ? { address_id: addressId } : {}),
+      })
+    ),
+  placeOrder: async (payload: {
     confirmation_id: string;
     high_value_confirmed: boolean;
     payment_method?: "COD";
   }) =>
-    request<OrderSummary>("/api/v1/orders", {
-      method: "POST",
-      body: JSON.stringify({ ...payload, payment_method: "COD" }),
-    }),
-  listOrders: () => request<OrderSummary[]>("/api/v1/orders"),
-  trackOrder: (orderRef: string) =>
-    request<OrderSummary>(`/api/v1/orders/${encodeURIComponent(orderRef)}`),
-  cancelOrder: (orderRef: string, reason?: string) =>
-    request<OrderSummary>(`/api/v1/orders/${encodeURIComponent(orderRef)}/cancel`, {
-      method: "POST",
-      body: JSON.stringify(reason ? { reason } : {}),
-    }),
+    validateOrderSummary(
+      await request<unknown>("/api/v1/orders", {
+        method: "POST",
+        body: JSON.stringify({ ...payload, payment_method: "COD" }),
+      })
+    ),
+  listOrders: async () => {
+    const raw = await request<unknown>("/api/v1/orders");
+    if (!Array.isArray(raw)) mismatch("orders", "expected array");
+    return raw.map(validateOrderSummary);
+  },
+  trackOrder: async (orderRef: string) =>
+    validateOrderSummary(
+      await request<unknown>(`/api/v1/orders/${encodeURIComponent(orderRef)}`)
+    ),
+  cancelOrder: async (orderRef: string, reason?: string) =>
+    validateOrderSummary(
+      await request<unknown>(`/api/v1/orders/${encodeURIComponent(orderRef)}/cancel`, {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      })
+    ),
 
   // Chat & Conversations
   listConversations: () => request<ConversationSummary[]>("/api/v1/conversations"),
@@ -257,27 +453,37 @@ export const api = {
     }),
   getConversation: (conversationId: string) =>
     request<ConversationDetail>(`/api/v1/conversations/${conversationId}`),
-  sendChat: (payload: { message: string; conversation_id?: string | null }) =>
-    request<ChatTurnResponse>("/api/v1/chat", {
+  sendChat: async (payload: { message: string; conversation_id?: string | null }) => {
+    const data = await request<ChatTurnResponse>("/api/v1/chat", {
       method: "POST",
       body: JSON.stringify(
         payload.conversation_id
           ? { message: payload.message, conversation_id: payload.conversation_id }
           : { message: payload.message }
       ),
-    }),
-  confirmChatOrder: (payload: {
+    });
+    return {
+      ...data,
+      pending_confirmation: data.pending_confirmation
+        ? validateOrderPreview(data.pending_confirmation)
+        : null,
+      order: data.order ? validateOrderSummary(data.order) : null,
+    };
+  },
+  confirmChatOrder: async (payload: {
     confirmation_id: string;
     conversation_id?: string | null;
     high_value_confirmed: boolean;
   }) =>
-    request<OrderSummary>("/api/v1/chat/confirm", {
-      method: "POST",
-      body: JSON.stringify({
-        confirmation_id: payload.confirmation_id,
-        conversation_id: payload.conversation_id ?? undefined,
-        high_value_confirmed: payload.high_value_confirmed,
-        payment_method: "COD",
-      }),
-    }),
+    validateOrderSummary(
+      await request<unknown>("/api/v1/chat/confirm", {
+        method: "POST",
+        body: JSON.stringify({
+          confirmation_id: payload.confirmation_id,
+          conversation_id: payload.conversation_id ?? undefined,
+          high_value_confirmed: payload.high_value_confirmed,
+          payment_method: "COD",
+        }),
+      })
+    ),
 };

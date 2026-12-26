@@ -93,81 +93,117 @@ export interface CartItemView {
   name: string;
   veg_type: string;
   jain_friendly: boolean;
+  spice_level?: number;
   allergens: string[];
   unit_price: number;
+  prep_minutes: number;
   quantity: number;
   line_total: number;
-  prep_minutes: number;
 }
 
 export interface CartView {
-  cart_id: string | null;
-  restaurant: {
-    id: string;
-    name: string;
-    city: string;
-    is_open: boolean;
-  } | null;
+  cart_id: string;
+  restaurant_id: string | null;
+  restaurant_name: string | null;
+  is_open: boolean | null;
   items: CartItemView[];
   item_count: number;
   subtotal: number;
-  delivery_fee: number;
-  tax: number;
-  total_amount: number;
+  estimated_delivery_fee: number;
+  estimated_tax: number;
+  estimated_total: number;
   requires_high_value_confirm: boolean;
+}
+
+export interface OrderPreviewRestaurant {
+  id: string;
+  name: string;
+  city: string;
+  cuisine: string;
+}
+
+export interface OrderPreviewAddress {
+  id: string;
+  label: string;
+  address_line: string;
+  city: string;
+}
+
+export interface OrderPreviewItem {
+  dish_id: string;
+  name: string;
+  unit_price: number;
+  quantity: number;
+  line_total: number;
+  prep_minutes?: number;
+  veg_type?: string;
+  jain_friendly?: boolean;
+  allergens?: string[];
 }
 
 export interface OrderPreview {
   preview_id: string;
   confirmation_id: string;
-  restaurant_id: string;
-  restaurant_name: string;
-  address_id: string;
+  expires_at: string;
+  restaurant: OrderPreviewRestaurant;
+  address: OrderPreviewAddress;
+  items: OrderPreviewItem[];
   subtotal: number;
   delivery_fee: number;
   tax: number;
   total_amount: number;
-  eta_minutes: number;
-  travel_minutes: number;
   max_prep_minutes: number;
+  travel_minutes: number;
+  eta_minutes: number;
   requires_high_value_confirm: boolean;
-  expires_at: string;
-  items?: Array<{
-    dish_id: string;
-    name: string;
-    quantity: number;
-    unit_price: number;
-    line_total: number;
-  }>;
+  warnings: string[];
+}
+
+export interface OrderRestaurantRef {
+  id: string;
+  name: string | null;
+  city: string | null;
+}
+
+export interface OrderDeliveryAddressSnapshot {
+  label?: string | null;
+  address_line?: string | null;
+  city?: string | null;
+  lat?: number | null;
+  lng?: number | null;
+}
+
+export interface OrderItemSnapshot {
+  dish_id: string;
+  name: string;
+  unit_price: number;
+  quantity: number;
+  line_total: number;
+}
+
+export interface OrderTimelineEvent {
+  status: string;
+  note: string | null;
+  timestamp: string | null;
 }
 
 export interface OrderSummary {
   order_id: string;
   order_code: string;
   status: string;
-  restaurant_id: string;
-  restaurant_name: string;
+  restaurant: OrderRestaurantRef;
+  delivery_address: OrderDeliveryAddressSnapshot | null;
+  items: OrderItemSnapshot[];
   subtotal: number;
   delivery_fee: number;
   tax: number;
   total_amount: number;
-  eta_minutes?: number;
-  placed_at?: string;
-  cancelled_at?: string | null;
-  cancel_reason?: string | null;
+  eta_minutes: number;
+  payment_method: string;
+  cancelled_reason: string | null;
+  placed_at: string | null;
+  timeline: OrderTimelineEvent[];
   history_sync_warning?: string;
-  items?: Array<{
-    dish_id: string;
-    dish_name: string;
-    unit_price: number;
-    quantity: number;
-    line_total: number;
-  }>;
-  events?: Array<{
-    status: string;
-    note?: string | null;
-    created_at: string;
-  }>;
 }
 
 export interface MCPCallTrace {

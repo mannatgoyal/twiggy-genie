@@ -89,12 +89,16 @@ export function CartViewPanel({
         <div className="mb-3 flex items-center justify-between border-b border-stone-200 pb-3">
           <div>
             <h2 className="text-lg font-bold text-stone-900">
-              {cart.restaurant?.name ?? "Your Cart"}
+              {cart.restaurant_name ?? "Your Cart"}
             </h2>
-            {cart.restaurant && (
+            {cart.restaurant_id && (
               <p className="text-xs text-stone-500">
-                {cart.restaurant.id} · {cart.restaurant.city} ·{" "}
-                {cart.restaurant.is_open ? "Open" : "Closed"}
+                {cart.restaurant_id} ·{" "}
+                {cart.is_open === true
+                  ? "Open"
+                  : cart.is_open === false
+                    ? "Closed"
+                    : "Status unavailable"}
               </p>
             )}
           </div>
@@ -178,15 +182,19 @@ export function CartViewPanel({
           </div>
           <div className="flex justify-between text-stone-600">
             <dt>Delivery fee (free ≥ ₹500)</dt>
-            <dd>{cart.delivery_fee === 0 ? "Free" : `₹${cart.delivery_fee}`}</dd>
+            <dd>
+              {cart.estimated_delivery_fee === 0
+                ? "Free"
+                : `₹${cart.estimated_delivery_fee}`}
+            </dd>
           </div>
           <div className="flex justify-between text-stone-600">
             <dt>Tax (5%)</dt>
-            <dd>₹{cart.tax}</dd>
+            <dd>₹{cart.estimated_tax}</dd>
           </div>
           <div className="flex justify-between pt-1 text-base font-bold text-stone-900">
             <dt>Estimated Total</dt>
-            <dd>₹{cart.total_amount}</dd>
+            <dd>₹{cart.estimated_total}</dd>
           </div>
         </dl>
 
