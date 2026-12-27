@@ -7,10 +7,12 @@ This guide describes the simplest reliable single-container cloud deployment arc
 Deploy **one Dockerized FastAPI web service** (Render, Railway, or Fly.io) backed by **managed PostgreSQL 16** and a **hosted OpenAI-compatible structured-JSON LLM API**:
 
 - The multi-stage `Dockerfile` builds `frontend/dist` and serves:
-  - `/` — React/Vite SPA
-  - `/api/v1/*` — Authenticated REST API
+  - `/` — React/Vite SPA (streaming Genie Chat + persistent live cart panel)
+  - `/api/v1/*` — Authenticated REST API (including SSE `POST /api/v1/chat/stream` and backward-compatible `POST /api/v1/chat`)
   - `/mcp` — JWT-authenticated FastMCP Streamable HTTP server (all 9 tools)
   - `/health` — Liveness + PostgreSQL ping (`200` healthy / `503` degraded)
+- **Status note:** Hosted cloud deployment and live hosted `openai_compat` inference have **not** been executed or verified yet. Local verification covers PostgreSQL 16, Uvicorn, Ollama `qwen3:4b`, and Docker image builds.
+- **Reverse-proxy buffering note (SSE):** `POST /api/v1/chat/stream` sets `Cache-Control: no-cache` and `X-Accel-Buffering: no`. Ensure any managed ingress/CDN/nginx layer disables response buffering for `/api/v1/chat/stream` so live events and the commit-before-EOF frame arrive progressively.
 - **Do not assume local Ollama is available in cloud production.** Startup validation (`validate_production_safety()`) intentionally **refuses to boot** when `APP_ENV=production` with loopback Ollama (`127.0.0.1` / `localhost`).
 
 ## 2. Database Provisioning & Migrations
@@ -69,7 +71,9 @@ Deploy **one Dockerized FastAPI web service** (Render, Railway, or Fly.io) backe
 - **In-memory auth rate limiter:** Protects a single worker process only. Multi-worker/replica production deployments should add ingress/CDN rate limiting or Redis-backed counters.
 - **No distributed 2PC:** `/mcp` tool mutations and REST-side message/context persistence commit independently. `reconcile_conversation_context()` recovers stale references from authoritative PostgreSQL state.
 - **No JWT revocation list:** Issued tokens remain valid until expiry (`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`). Use shorter TTLs in high-security production deployments.
-- **Browser token storage:** The browser SPA authenticates exclusively via the `HttpOnly; SameSite=Lax; Secure` cookie (no JWT is stored in `sessionStorage`/`localStorage` or accessible to JavaScript). State-changing cookie-authenticated REST requests enforce strict `Origin`/`Referer` CSRF validation (`403 CSRF_ORIGIN_DENIED`). External API and `/mcp` clients continue to use strict `Authorization: Bearer <jwt>` precedence.
+- **Browser token storage:** The browser SPA authenticates exclusively via the `HttpOnly; SameSite=Lax; Secure` cookie (no JWT is stored in `sessionStorage`/`localStorage` or accessible to JavaScript). Pure-ASGI `_CSRFAndSecurityHeadersMiddleware` enforces strict `Origin`/`Referer` CSRF validation (`403 CSRF_ORIGIN_DENIED`) on state-changing cookie-authenticated REST requests (including `/api/v1/chat/stream`) without buffering SSE responses. External API and `/mcp` clients continue to use strict `Authorization: Bearer <jwt>` precedence.
+- **Deterministic SSE streaming:** `POST /api/v1/chat/stream` streams live progress, redacted tool events, and chunked deterministic response text (**not** raw LLM token streaming). Client aborts (`Stop` / switching conversations) do not roll back already-dispatched MCP mutations.
+- **Hosted inference unverified:** `LLM_PROVIDER=openai_compat` is contract-tested with mocks only; live testing against a paid hosted API should be completed during deployment smoke verification.
 - **Dataset licensing:** `data/` is excluded from Git and the Docker image pending redistribution permission verification.
 - **Estimated monthly cost (starter single-instance):**
   - Web container (512 MB–1 GB RAM): ~\$5–\$10/mo (Render Starter / Railway / Fly.io)

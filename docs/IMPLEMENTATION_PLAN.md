@@ -1,12 +1,35 @@
 # Twiggy Genie — Revised Implementation Plan (Deterministic Routing)
 
-> **Status:** Planning document only (Revision 2). **No application code exists yet.** Implementation begins after review and approval.
-> **Key revision:** Replaced native LLM tool calling with **Ollama `qwen3:4b` schema-constrained JSON extraction → Pydantic validation → deterministic Python intent routing → 8 JWT-authenticated MCP tools**.
+> **Status:** Updated through **Phase K** (`0779cdb`). Phases 0–7, A–F, H–I, J1–J3, and K are **complete** locally (Phases 0–J2 pushed to `origin/main` through `236865b`; J3 `3fe39ca` and K `0779cdb` committed locally). Hosted cloud deployment, `G2`, `G3`, raw LLM token streaming, and automated frontend unit/E2E tests remain **not implemented / pending**.
+> **Key revision:** Replaced native LLM tool calling with **Ollama `qwen3:4b` schema-constrained JSON extraction → Pydantic validation → deterministic Python intent routing → 9 JWT-authenticated MCP tools** (original 8 + atomic `swap_cart_item` added in Phase C).
 > **Priority:** All **100 core points** first. Bonus polish deferred until core tests, evals, and deployment pass.
 
 ---
 
-## Revised Phase Overview (Matches Extraction → Routing → MCP Dependencies)
+## Current Implementation Status (Post-Phase K)
+
+| Phase / Item | Status | Notes |
+|---|---|---|
+| **Phases 0–7** (foundation, DB/seed, auth/commerce, LLM extraction, router, MCP, chat orchestration, SPA + 40-intent eval) | **Complete** | Pushed to `origin/main` |
+| **Phase A** (frontend/backend DTO contract alignment + `test_api_contracts.py`) | **Complete** | `eae2e9d` |
+| **Phase B** (exact `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` lifecycle) | **Complete** | `97c058b` |
+| **Phase C** (atomic `swap_cart_item` 9th MCP tool + `max_eta_minutes` ETA filter) | **Complete** | `6b51243` |
+| **Phase D** (eval metrics: task success, violations, avg routed tool calls, latency, tokens, cost) | **Complete** | `f1fccfe` |
+| **Phases E & F** (local browser walkthrough + `LLM_TIMEOUT_SECONDS=30` reliability retest) | **Complete** | `4ec85c9`; 5/9 turns >15s, 0/9 timed out at 30s |
+| **Phases G, H & I** (submission audit, doc/hygiene cleanup, pushed `main` to GitHub) | **Complete** | `efed4be` |
+| **Phase J1 (+J1.1/J1.2)** (backend SSE `POST /api/v1/chat/stream`, pure-ASGI middleware, commit-before-EOF HV warning) | **Complete** | `04e0143` (pushed) |
+| **Phase J2 (+J2.1)** (frontend SSE client, live tool/status UI, EOF locking, atomic bubble swap) | **Complete** | `236865b` (pushed) |
+| **Phase J3** (`streamGenRef` abort/guard on chat switch, `SQLAlchemyError` rollback/logging, disabled HV checkbox) | **Complete** | `3fe39ca` (local); `98/98` backend tests green |
+| **Phase K** (persistent live cart panel: `xl+` 3-col, `<xl` collapsible drawer, `cartFetchGenRef`, `manualCartSeq`) | **Complete** | `0779cdb` (local); `typecheck`/`build`/Chrome verified |
+| **Raw LLM token streaming** | **Not Implemented** | SSE streams progress, tools & chunked deterministic text only |
+| **G2 — Preference memory from past orders** | **Not Implemented** | Out of current scope |
+| **G3 — SSE/WebSocket live order tracking** | **Not Implemented** | On-demand tracking fetch only |
+| **Automated frontend unit/E2E tests (Vitest/Playwright)** | **Not Implemented** | Verified via `tsc`, Vite build, and Chrome DevTools MCP |
+| **Hosted cloud deployment & live `openai_compat` test** | **Pending** | Guide ready in [DEPLOYMENT.md](DEPLOYMENT.md) |
+
+---
+
+## Revised Phase Overview (Historical Revision 2 Build Plan, Pre-Phase C)
 
 | Phase | Est. Window | Milestone | Primary Exit Criteria |
 |---|---|---|---|
@@ -72,8 +95,8 @@
 - Write `tests/test_intent_router.py` covering every intent, context follow-ups, missing arguments, ambiguous references, allergen refusals, and empty city-cuisine cases.
 - **Done when:** Router produces exact deterministic execution plans without calling an LLM for routing decisions.
 
-### Phase 5 — Eight Authenticated MCP Tools (`/mcp`)
-- `backend/app/mcp_server/server.py`: FastMCP Streamable HTTP mounted at `/mcp`, **Bearer JWT middleware enforced on all 8 tools**:
+### Phase 5 — Authenticated MCP Tools (`/mcp`)
+- `backend/app/mcp_server/server.py`: FastMCP Streamable HTTP mounted at `/mcp`, **Bearer JWT middleware enforced on all 9 tools** (original 8 listed below + atomic `swap_cart_item` added in Phase C):
   1. `search_restaurants`
   2. `get_menu`
   3. `add_to_cart` *(supports `mode: "add" | "set"`)*
@@ -113,7 +136,7 @@
 
 ## Core-First Scope & Deferred Bonus Items
 
-- **Must ship (100 core points):** Original dataset IDs/fields preserved; normalized Postgres schema; per-user auth & isolation; all 8 JWT-authenticated MCP tools; schema-constrained extraction + deterministic Python routing (zero reliance on native tool calling); atomic expiring single-use cart-hash-bound `confirmation_id` + `>₹2,000` gate; cart mutation preview invalidation; prompt-injection defense; eval runner over ≥25 (target 40) intents; minimal working web UI + deployment.
+- **Must ship (100 core points):** Original dataset IDs/fields preserved; normalized Postgres schema; per-user auth & isolation; all 9 JWT-authenticated MCP tools (original 8 + atomic `swap_cart_item` added in Phase C); schema-constrained extraction + deterministic Python routing (zero reliance on native tool calling); atomic expiring single-use cart-hash-bound `confirmation_id` + `>₹2,000` gate; cart mutation preview invalidation; prompt-injection defense; eval runner over ≥25 (target 40) intents; minimal working web UI + deployment.
 - **Deferred (bonus only):** Real payment gateway, real maps/routing API, Redis/Celery, multi-restaurant split carts, voice input, live courier WebSocket map, OAuth.
 
 ---

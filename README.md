@@ -13,7 +13,8 @@ Instead of relying on unreliable native LLM tool calling from small local models
    `search_restaurants`, `get_menu`, `add_to_cart`, `swap_cart_item`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`
    *(The original 8 tools remain backward-compatible; `swap_cart_item` was added in Phase C so conversational swaps execute atomically inside one PostgreSQL transaction.)*
 5. **Template-first grounded response generator** (zero leaked tokens or raw merchant instructions)
-6. **React 18 + Vite + TypeScript + Tailwind SPA** authenticating strictly via `HttpOnly; SameSite=Lax` cookie with Origin/Referer CSRF protection and calling only `/api/v1/*`
+6. **Authenticated SSE chat streaming (`POST /api/v1/chat/stream`)** emitting live progress `status` events, redacted `tool_start`/`tool_result` events, and progressive chunked deterministic response text *(explicitly **not** raw LLM token streaming)* alongside the backward-compatible synchronous `POST /api/v1/chat`
+7. **React 18 + Vite + TypeScript + Tailwind SPA** authenticating strictly via `HttpOnly; SameSite=Lax` cookie with pure-ASGI Origin/Referer CSRF protection, calling only `/api/v1/*`, with a **persistent live cart panel** (`LiveCartPanel.tsx`) beside Genie Chat (`xl+` 3-column; `<xl` collapsible bar/drawer)
 
 Full architectural specification: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
@@ -27,7 +28,8 @@ Full architectural specification: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Untrusted merchant descriptions isolated as `untrusted_description` and excluded from extraction prompts
 - Cryptographically hashed, 5-minute expiring, single-use, cart-hash-bound `confirmation_id`
 - Automatic preview invalidation on any cart mutation (including atomic `swap_cart_item`)
-- Explicit second confirmation gate for orders above ₹2,000 (persisted strictly after ASGI body delivery)
+- Explicit second confirmation gate for orders above ₹2,000; over SSE, `message_complete` is sent with `more_body=True`, `high_value_warned_preview_id` is committed strictly before the closing EOF frame (`more_body=False`), and `SQLAlchemyError` rolls back fail-closed with redacted structured logging
+- Stream-generation guards (`streamGenRef`) + abort on conversation switch / `+ New Chat` prevent stale stream callbacks from leaking into another conversation; `ConfirmationCard` controls (including the high-value checkbox) remain locked until stream EOF and while submitting
 - Persistent, idempotent, concurrency-safe order lifecycle: `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` (`CANCELLED` terminal in `PLACED`/`ACCEPTED`)
 - Single-process auth rate limiting (`429 RATE_LIMITED`), CORS allowlist, security headers, and configurable MCP DNS-rebinding host allowlist
 
@@ -123,7 +125,7 @@ Reports are written to gitignored `reports/eval_latest.json` and `reports/eval_l
 | **M4** | Genie Agent (NL ordering over MCP, `"make it two"`, `"swap ... less spicy"`, clarification, preview-before-order, invalidation) | **Complete** | `test_chat_orchestration.py`, `test_intent_router.py`, `test_phase_c.py` |
 | **M5** | Guardrails (backend allergen/diet, `>₹2,000` gate, injection defense, rollback safety) | **Complete** | `test_guardrails.py`, `test_confirmations.py`, `6/6` adversarial probes |
 | **M6** | Evals (≥25 intents end-to-end, metrics & README summary) | **Complete** | `scripts/eval.py` (40/40 intents, actual token usage, cost, avg tool calls, constraint violations) |
-| **G1** | Streaming & Tool Traces | **Partial** | Redacted `mcp_calls[]` & `extracted_intent` traces in API/DB/UI; **no response token streaming** |
+| **G1** | Streaming & Tool Traces | **Complete** *(deterministic SSE)* | `POST /api/v1/chat/stream` emits live `status`, redacted `tool_start`/`tool_result`, and chunked deterministic `text_delta` (**not** raw LLM token streaming); persistent live cart panel (`LiveCartPanel.tsx`) beside chat (`tests/test_chat_streaming.py`, Phase J2/J3/K browser checks) |
 | **G2** | Preference Memory from Past Orders | **Absent** | Not implemented |
 | **G3** | SSE/WebSocket Live Order Tracking | **Absent** | Not implemented (on-demand tracking fetch only) |
 
@@ -151,17 +153,31 @@ All `/api/v1/*` endpoints below require auth (Bearer JWT or `HttpOnly` cookie wi
 | | `POST /api/v1/orders` (`201`) | Redeem `confirmation_id` (enforces `>₹2,000` high-value flag) |
 | | `GET /api/v1/orders`, `GET /api/v1/orders/{order_ref}` | List / track orders by UUID or `order_code` |
 | | `POST /api/v1/orders/{order_ref}/cancel` | Cancel order (allowed in `PLACED` or `ACCEPTED` only) |
-| **Chat** | `POST /api/v1/chat`, `POST /api/v1/chat/confirm` (`201`) | Multi-turn Genie orchestration & explicit preview confirmation |
+| **Chat** | `POST /api/v1/chat`, `POST /api/v1/chat/confirm` (`201`) | Synchronous multi-turn Genie orchestration & explicit preview confirmation |
+| | `POST /api/v1/chat/stream` | Authenticated SSE turn stream (`message_start`, `status`, `tool_start`, `tool_result`, `text_delta`, `message_complete`, `error`); commits HV warning before EOF; preserves `POST /api/v1/chat` |
 | | `GET /api/v1/conversations`, `POST /api/v1/conversations` (`201`), `GET /api/v1/conversations/{conversation_id}` | List/create/read user-scoped conversations |
 
 **Simulated Order Lifecycle (`orders.status` + persistent `order_status_events`):**
 
 `PLACED` (`t=0`) → `ACCEPTED` (`+1m`) → `PREPARING` (`+3m`) → `OUT_FOR_DELIVERY` (`+max(3, min(eta, max(5, eta-10)))m`) → `DELIVERED` (`+eta m`). `CANCELLED` is a separate terminal state allowed only while `PLACED` or `ACCEPTED`.
 
+## Streaming Chat & Persistent Live Cart Panel (Phases J1–J3 & K)
+
+- **SSE streaming (`POST /api/v1/chat/stream`):**
+  - Reuses the exact extraction, Pydantic validation, deterministic routing, `/mcp` execution, guardrails, and template-first response pipeline of `POST /api/v1/chat` (which remains unchanged).
+  - Emits monotonically numbered SSE events (`message_start`, `status`, `tool_start`, `tool_result`, `text_delta`, `message_complete`, `error`) with sensitive keys (`confirmation_id`, `token_hash`, `access_token`, `jwt`, `bearer_token`, `authorization`, `password`) redacted in tool events and persisted traces.
+  - **Important distinction:** Structured LLM intent extraction remains non-streaming; `text_delta` streams **chunked deterministic template response text** for progressive UI display — **not** raw LLM-generated token streaming.
+  - Uses pure-ASGI `_CSRFAndSecurityHeadersMiddleware` in `backend/app/main.py` (replacing `BaseHTTPMiddleware`) so ASGI `send()`/`receive()` delivery and `http.disconnect` propagate deterministically. For high-value warnings, `message_complete` is sent with `more_body=True`, PostgreSQL commits `high_value_warned_preview_id`, and only then is the closing EOF frame (`more_body=False`) sent. `SQLAlchemyError` during warning persistence rolls back safely, logs a redacted structured warning, and leaves the marker unset (fail-closed).
+  - In `ChatView.tsx`, terminal events are buffered until `reader.read()` returns `done: true`, keeping input, `Stop` (while `finalizing`), and `ConfirmationCard` (including its high-value checkbox) locked until EOF. Switching conversations or clicking `+ New Chat` aborts the active stream and increments `streamGenRef` so late callbacks cannot bleed into another chat.
+- **Persistent live cart panel (`frontend/src/components/LiveCartPanel.tsx`):**
+  - **Desktop (`xl+`, `>= 1280px`):** 3-column layout (`sidebar | chat | sticky live cart`).
+  - **Tablet & mobile (`< 1280px`):** Compact collapsible cart summary bar + inline drawer placed above the chat panel so the message input stays unobstructed.
+  - **State & synchronization:** `App.tsx` owns the single shared `cart`, `cartLoading`, `cartError`, `manualCartSeq`, and `cartFetchGenRef` (zero polling, reset on logout/`401`). `refreshCart()` preserves the last known cart on fetch errors and exposes `Retry`. Manual edits (`−`, `+`, `Remove`, `Clear`) use the authoritative `CartView` returned by REST mutations via `applyCartUpdate()` (invalidating older in-flight `GET`s, skipping redundant `GET`s, and incrementing `manualCartSeq` to clear any stale `pendingPreview` in `ChatView`). Chat-driven mutations (`add_to_cart`, `swap_cart_item`, `place_order`, `cancel_order`) refresh on successful `onToolResult` (`isCurrent()`-guarded) and again at stream EOF. Manual edits pause while Genie streams or confirms (`chatBusy`), and **Review & Checkout** opens the existing `Cart` tab (zero duplicated preview/confirmation logic).
+
 ## Verification Commands
 
 ```powershell
-# Full backend + MCP + security + lifecycle + Phase C suite (90 tests)
+# Full backend + MCP + security + lifecycle + Phase C + SSE streaming suite (98 tests)
 .venv\Scripts\python.exe -m pytest -c backend/pyproject.toml -v
 
 # Migration drift check
@@ -171,13 +187,15 @@ Set-Location backend; ..\.venv\Scripts\python.exe -m alembic check
 Set-Location frontend; npm run typecheck; npm run build
 ```
 
+Latest verified automated suite (Phase J3, `3fe39ca`): **`98 passed, 1 warning in 120.13s`** (only warning: `StarletteDeprecationWarning` for `httpx` with `starlette.testclient`), including **8 tests** in `tests/test_chat_streaming.py` (protocol/ordering/redaction, auth/CSRF/404 isolation, timeout/replay safety, failed-send & `http.disconnect`, 5× zero-poll HV race check, sanitized unexpected error, deterministic terminal-vs-EOF ordering, and `SQLAlchemyError` rollback/fail-closed logging). Frontend `typecheck` (`0` errors) and `build` (`806ms`, `dist/assets/index-DSU3lCGu.js`) passed in Phase K (`0779cdb`).
+
 ## Deployment
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the single-container Docker (`Dockerfile`) + managed PostgreSQL 16 + hosted `LLM_PROVIDER=openai_compat` deployment guide, required production env vars, health checks, and cost estimates.
 
 ## AI Usage Log
 
-- **Development assistant (Antigravity):** Used for architecture drafting, repository scaffolding, SQLAlchemy/Alembic migration generation, deterministic router/service/MCP implementation, React SPA scaffolding, automated test authoring, compliance audits, and documentation updates. All generated code was verified via automated pytest suites, Alembic drift checks, TypeScript typechecks, Vite production builds, Docker container probes, and live Ollama evaluations.
+- **Development assistant (Antigravity):** Used for architecture drafting, repository scaffolding, SQLAlchemy/Alembic migration generation, deterministic router/service/MCP implementation, SSE streaming and pure-ASGI middleware hardening (Phases J1–J3), React SPA and persistent live cart panel implementation (Phases 7, J2, J3, K), automated test authoring, compliance/code audits, and documentation updates. All generated code was verified via automated pytest suites, Alembic drift checks, TypeScript typechecks, Vite production builds, Docker container probes, live Chrome DevTools MCP walkthroughs, and live Ollama evaluations.
 - **Runtime inference model (`qwen3:4b` via Ollama locally):** Used strictly for **schema-constrained JSON intent & constraint extraction** (never native tool calling, never SQL/DB access, never authorization or safety enforcement). Production deployments support swapping to a hosted structured-JSON `openai_compat` provider via environment variables.
 
 ## Browser Verification (Phases E & F)
@@ -187,16 +205,22 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the single-container Docker (`D
   - **5/9** turns exceeded the default 15 seconds (`15.6s`, `22.7s`, `25.4s`, `26.6s`, `27.4s`).
   - **0/9** timed out at the temporary 30-second timeout (`9/9` passed; both injections reached model extraction and were safely contained).
   - Observed latency: **mean `18,502 ms`**, **median `15,643 ms`**, **p95 `27,360 ms`** (max of `n=9`).
+- **Phases J2.1, J3 & K (browser-only verification via `chrome-devtools-standalone`, temporary `LLM_TIMEOUT_SECONDS=30`):** *(These UI flows have no automated Vitest/Playwright tests yet.)*
+  - **J2.1 (streaming & finalization):** Verified live search and high-value preview (`₹2,161`) streaming, `MutationObserver` confirming **0 duplicate assistant bubbles**, `Completing delivery verification…` EOF indicator, disabled `Confirm & Place Order` until checkbox, persisted `high_value_warned_preview_id` in PostgreSQL, and clean reload persistence.
+  - **J3 (navigation race & checkbox lock):** Using temporary in-page `window.fetch` hooks (no repo edits) to hold `/api/v1/chat/stream` and `/api/v1/chat/confirm`, verified switching conversations and clicking `+ New Chat` mid-stream aborted active requests and ignored late stale chunks, and verified the high-value checkbox (`disabled={submitting}`) and card buttons locked during confirm submission and re-enabled on error.
+  - **Phase K (persistent live cart panel at `1440px`, `1280px`, `390px`):** Verified empty state, chat `add_to_cart`, quantity update (including mid-turn `Updating…` and paused controls), `swap_cart_item`, manual `+` invalidating an active `ConfirmationCard` with exactly 1 `PATCH` (zero redundant `GET`), `−`, `Review & Checkout` tab sync, simulated `503` refresh failure preserving last synced cart + `Retry` recovery, `Remove`/`Clear`, zero horizontal overflow (`1442px`, `1282px`, `390px` collapsed & expanded), and exact `686px` chat / `310px` cart columns at `1280px`.
 
 ## Known Limitations & Unimplemented Features
 
-- **Unimplemented good-to-have items:** Response token streaming (`G1` partial), preference memory from past orders (`G2`), and SSE/WebSocket live order tracking (`G3`).
+- **Deterministic SSE vs LLM token streaming:** `POST /api/v1/chat/stream` streams progress, redacted tool events, and **chunked deterministic template response text** — **not** raw LLM-generated token streaming.
+- **Unimplemented good-to-have items:** Preference memory from past orders (`G2`) and SSE/WebSocket live order tracking (`G3`).
+- **No automated frontend unit/E2E tests:** Backend/MCP/SSE behavior is covered by 98 automated `pytest` tests; `ChatView`, `LiveCartPanel`, and `ConfirmationCard` interactions were verified via TypeScript typecheck, Vite build, and manual/MCP-driven browser walkthroughs (not Vitest/Playwright in CI).
 - **Local Ollama timeout headroom:** Default `LLM_TIMEOUT_SECONDS=15` is tight for local `qwen3:4b` (5/9 Phase F turns exceeded 15s, p95 `27,360 ms`). Set `LLM_TIMEOUT_SECONDS=30` (as in `docker-compose.yml` full profile) only as a local Ollama override, or use a faster hosted `openai_compat` model in production.
-- **Minor UI polish items:** `BrowseView` does not expose `min_rating`, `max_eta_minutes`, or `city` override controls (supported on REST/MCP APIs); `LLM_TIMEOUT` clears the inline `ConfirmationCard` in `ChatView` (server preview remains unaffected until expiry/mutation); same-timestamp chat rows lack a secondary tie-breaker sort on reload; `CartView` relies on local React state until refresh/mutation after external tab updates.
+- **Minor UI polish items:** `BrowseView` does not expose `min_rating`, `max_eta_minutes`, or `city` override controls (supported on REST/MCP APIs); `LLM_TIMEOUT` clears the inline `ConfirmationCard` in `ChatView` (server preview remains unaffected until expiry/mutation); same-timestamp chat rows lack a secondary tie-breaker sort on reload; manual edits in `LiveCartPanel` pause while Genie streams/confirms (`10–30s` on local Ollama); `aria-controls`/`id` pairing on the mobile cart toggle is a minor optional improvement.
 - **Single-process auth rate limiter:** In-memory sliding window protects one worker only; multi-worker production should add gateway/CDN or Redis rate limiting.
 - **No JWT revocation list:** Tokens stay valid until expiry (`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`).
-- **No distributed 2PC:** `/mcp` tool commits and REST message/context commits are independent; recovery relies on PostgreSQL state reconciliation.
-- **Hosted `openai_compat` provider not live-tested** against a paid external API (contract-tested with mocks; local `qwen3:4b` was live-tested across all 40 intents).
+- **No distributed 2PC / abort rollback:** `/mcp` tool commits and REST message/context commits are independent, and aborting a browser stream (`Stop` or switching chats) does not roll back an already-dispatched MCP mutation; recovery relies on PostgreSQL state reconciliation.
+- **Hosted deployment & `openai_compat` provider not live-verified:** Hosted cloud deployment has not been run yet; `openai_compat` is contract-tested with mocks while local `qwen3:4b` was live-tested across all 40 intents.
 - **Local `qwen3:4b` latency** (~16.5s median) reflects local hardware; hosted structured-JSON models will be faster.
 - **Dataset redistribution rights unverified:** `data/` is excluded from Git and Docker images.
 

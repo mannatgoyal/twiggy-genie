@@ -1,6 +1,6 @@
 # Twiggy Genie — Architecture Specification
 
-> **Status:** Architecture & repository analysis only (Revision 2 — Deterministic Routing & Qwen3:4B Extraction). **No application code exists yet.** Every schema, endpoint, MCP tool, extraction contract, router rule, security control, and evaluation workflow in this document is a proposed design to be implemented next.
+> **Status:** Implemented through **Phase K** (`0779cdb`). Sections 1–2 preserve the original pre-implementation repository/dataset audit for reference; Sections 4.3–4.4, 13.2, 14, 16.2, and 18 reflect the current implemented system (**9 authenticated MCP tools**, SSE chat streaming, J3 hardening, and persistent live cart panel). Hosted cloud deployment has not been executed yet.
 
 ---
 
@@ -127,7 +127,7 @@ Verified directly against open restaurants (`is_open: true`):
 |---|---|---|---|
 | Natural-language understanding | Parses utterance + compact context into intent JSON | Validates JSON with Pydantic; rejects malformed/unsupported output | Never parses raw prose |
 | Context & pronoun resolution | Hints referenced entity/quantity (e.g. `quantity=3`, `relative_ref="last_item"`) | Resolves concrete `restaurant_id` / `dish_id` from persisted `conversations.context` & live cart | Receives concrete typed IDs only |
-| Intent-to-tool mapping | Classifies intent enum only | Explicitly maps intent → one or more allowed MCP calls (or clarification/refusal) | Exposes exactly 8 typed tools |
+| Intent-to-tool mapping | Classifies intent enum only | Explicitly maps intent → one or more allowed MCP calls (or clarification/refusal) | Exposes exactly 9 typed tools (original 8 + atomic `swap_cart_item`) |
 | Diet, allergen, city, `is_open` | Extracts user-stated preferences | Computes stricter intersection with DB user profile; blocks unsafe requests | Enforces rules inside backend services & SQL |
 | Pricing, ETA, totals, `>₹2,000` | Never computes authoritative prices/ETAs | Server-side calculation from DB prices + Haversine formula | Returns authoritative server figures |
 | Authentication & isolation | Never handles JWTs or `user_id` | Forwards caller's Bearer JWT on every MCP call; checks ownership | Validates JWT middleware on **all 9 tools** (Bearer only; no cookie fallback); scopes all queries to `current_user.id` |
@@ -145,16 +145,16 @@ flowchart LR
     User["User Browser (Genie UI)"]
     Grader["Automated Evaluator / External MCP Client"]
     subgraph App["FastAPI Service (Single Container)"]
-        FE["Static Built React/Vite UI (/)"]
+        FE["Static Built React/Vite UI (/, LiveCartPanel)"]
         REST["Commerce & Auth REST API (/api/v1/*)"]
-        CHAT["Chat Endpoint (/api/v1/chat & /confirm)"]
+        CHAT["Chat Endpoints (/api/v1/chat, /chat/stream, /chat/confirm)"]
         ORCH["Orchestrator + Context Store"]
         EXT["LLM Provider Adapter (Schema-Constrained JSON)"]
         VAL["Pydantic Extraction Validator"]
         RTR["Deterministic Python Intent Router"]
         MCPCLI["Authenticated MCP Client (User JWT)"]
         RESP["Response Generator (Template-First + Optional LLM)"]
-        MCP["FastMCP Server (Streamable HTTP /mcp, 8 Auth Tools)"]
+        MCP["FastMCP Server (Streamable HTTP /mcp, 9 Auth Tools)"]
         SVC["Shared Domain Services (Auth, Catalog, Cart, Orders, Guardrails)"]
     end
     PG[("PostgreSQL 16")]
@@ -210,6 +210,58 @@ sequenceDiagram
 ```
 
 **Hard safety invariant:** The LLM never touches PostgreSQL, never calls MCP directly, never passes `user_id` or free-text delivery addresses, and never authorizes `place_order`.
+
+### 4.3 SSE Streaming Flow, EOF Locking & J3 Hardening (`POST /api/v1/chat/stream`)
+
+`POST /api/v1/chat/stream` is an additive Server-Sent Events endpoint reusing the exact same `handle_chat_turn(...)` orchestrator as `POST /api/v1/chat` (which remains unchanged and backward-compatible).
+
+```mermaid
+sequenceDiagram
+    participant B as Browser (ChatView + api.streamChat)
+    participant MW as Pure-ASGI CSRF & Headers Middleware
+    participant S as _WarningTrackingSSEResponse
+    participant O as handle_chat_turn + dispatcher
+    participant DB as PostgreSQL
+
+    B->>MW: POST /api/v1/chat/stream (HttpOnly cookie + Origin)
+    MW->>S: Pass through (401/403/404 returned pre-stream)
+    S-->>B: 200 text/event-stream (no Content-Length)
+    S->>O: Spawn producer task + http.disconnect watcher
+    O-->>S: message_start (user/assistant UUIDs)
+    O-->>S: status (loading_cart, extracting_intent, routing, executing_tools, persisting)
+    O-->>S: tool_start / tool_result (redacted args & summary)
+    O-->>S: text_delta (chunked deterministic template text)
+    S-->>B: message_complete (more_body=True if HV warning deferred)
+    Note over B: Buffers terminal event; keeps input, Stop & ConfirmationCard locked until EOF
+    S->>DB: persist_delivered_high_value_warning() (rollback + redacted log on SQLAlchemyError)
+    S-->>B: Empty closing chunk (more_body=False / EOF)
+    Note over B: reader.read() returns done=true; swaps live bubble atomically & unlocks controls
+```
+
+- **Typed SSE events (monotonic `id: 1..N`):** `message_start`, `status`, `tool_start`, `tool_result`, `text_delta`, `message_complete`, `error`.
+- **Deterministic chunking vs LLM token streaming:** LLM intent extraction stays non-streaming (`LLMProvider`). `text_delta` streams chunks produced by `chunk_response_text(...)` from the grounded template response — **not** raw LLM tokens.
+- **Redaction:** `_SENSITIVE_KEYS` (`confirmation_id`, `token_hash`, `access_token`, `jwt`, `bearer_token`, `authorization`, `password`) are recursively replaced with `[REDACTED]` in `tool_start.arguments`, `tool_result` summaries, and persisted `mcp_calls[]`. Plaintext `confirmation_id` appears only in `message_complete.pending_confirmation` (matching `POST /api/v1/chat`) for explicit UI confirmation.
+- **Pure-ASGI middleware (`backend/app/main.py`):** `_CSRFAndSecurityHeadersMiddleware` replaces Starlette's `BaseHTTPMiddleware` to prevent buffering and synthetic post-response `http.disconnect` events, while preserving `403 CSRF_ORIGIN_DENIED` and security headers (`nosniff`, `DENY`, `strict-origin-when-cross-origin`) on all responses.
+- **High-value warning commit-before-EOF ordering:** When a turn requires high-value warning delivery (`> ₹2,000`), `message_complete` is sent with `more_body=True`. Only after ASGI `send()` succeeds without error or disconnect does `persist_delivered_high_value_warning()` commit `high_value_warned_preview_id` in PostgreSQL; only then is the empty closing EOF frame (`more_body=False`) sent.
+- **J3 database-failure & navigation hardening:**
+  - `persist_delivered_high_value_warning()` catches both `AppError` and `SQLAlchemyError` (never generic `Exception`), rolls back safely, and emits redacted structured warnings (`high_value_warning_persistence_rejected` / `high_value_warning_persistence_db_error` with opaque IDs and `error_code`/`error_type` only). The closing EOF frame still executes in `finally`, leaving the marker unset (fail-closed) without escaping into ASGI.
+  - `ChatView.tsx` tracks a monotonically increasing `streamGenRef`. Switching conversations (`openConversation`) or clicking `+ New Chat` (`handleNewChat`) calls `cancelActiveStream()`, aborts the active `AbortController`, resets `sending`/`finalizing`/stream states, and ignores late callbacks from obsolete generations. Normal `Stop` aborts without bumping `streamGenRef`, preserving the `[Stopped before completion]` bubble and reconciliation.
+  - `ConfirmationCard.tsx` disables its high-value checkbox (`disabled={submitting}`) alongside action buttons while `submitting || sending`.
+
+### 4.4 Shared Cart State & Persistent Live Cart Panel (`LiveCartPanel.tsx`)
+
+- **Single source of truth (`frontend/src/App.tsx`):** Owns `cart`, `cartLoading`, `cartError`, `manualCartSeq`, and `cartFetchGenRef` (zero polling). `resetCartState()` bumps `cartFetchGenRef` and clears cart state on logout and `401`.
+- **Race-safe refresh & single-round-trip manual edits:**
+  - `refreshCart()` guards `setCart`, `setCartError`, and `setCartLoading` with `reqGen = ++cartFetchGenRef.current`, preserving the last known `cart` on fetch failure so transient errors show a `Retry` banner instead of appearing empty.
+  - Manual edits (`−`, `+`, `Remove`, `Clear`) in `LiveCartPanel` and `CartView` pass the authoritative `CartView` returned by REST mutations to `applyCartUpdate(nextCart)`, which bumps `cartFetchGenRef` (invalidating older in-flight `GET /api/v1/cart`), avoids redundant `GET` calls, and increments `manualCartSeq`.
+- **Mutation synchronization & preview invalidation:**
+  - Chat mutations (`add_to_cart`, `swap_cart_item`, `place_order`, `cancel_order`) trigger `onCartChanged()` on successful `onToolResult` (guarded by `isCurrent()`) and again at stream EOF.
+  - When `manualCartSeq` increments while `ChatView` holds a `pendingPreview`, `ChatView` clears `pendingPreview` + `confirmError` and displays an invalidation notice. Read-only refreshes never increment `manualCartSeq`.
+  - Manual cart controls in `LiveCartPanel` lock while `chatBusy` (`sending || confirming`) to avoid racing edits against an active turn.
+- **Responsive layout & checkout boundary:**
+  - Desktop `xl+` (`>= 1280px`): 3-column grid (`xl:grid-cols-[220px_minmax(0,1fr)_310px]`) inside `max-w-7xl` with sticky right-side `LiveCartPanel`.
+  - Below `xl`: non-obstructing collapsible cart summary bar and inline drawer above the chat panel (keeping the bottom input clear).
+  - No duplicate `ConfirmationCard` in `LiveCartPanel`; **Review & Checkout** switches to the existing `Cart` tab for address selection, preview, expiry, and high-value confirmation.
 
 ---
 
@@ -407,13 +459,13 @@ twiggy-genie/
 │       │   ├── mcp_bridge.py      # Authenticated MCP client calling /mcp with user JWT
 │       │   ├── response_generator.py  # Template-first grounded responder + optional LLM rephrase
 │       │   └── orchestrator.py    # 9-step chat turn coordinator
-│       └── mcp_server/            # FastMCP server (8 JWT-authenticated tools at /mcp)
+│       └── mcp_server/            # FastMCP server (9 JWT-authenticated tools at /mcp)
 ├── frontend/                      # Lightweight Vite + React + TypeScript + Tailwind SPA
 │   ├── package.json
 │   └── src/
-│       ├── api/                   # Typed fetch wrapper for /api/v1/*
-│       ├── components/            # Auth, Profile/Address, Chat (+ intent/tool trace), Cart, Confirm Modal (>₹2000), Orders
-│       └── App.tsx
+│       ├── api/                   # Typed fetch + ReadableStream SSE client for /api/v1/*
+│       ├── components/            # Auth, Profile, Chat (+ live tool/status stream), LiveCartPanel, Cart, ConfirmationCard, Orders
+│       └── App.tsx                # Shared cart state, race guards & tab routing
 ├── scripts/
 │   ├── seed.py                    # Idempotent loader for JSON datasets + optional demo users
 │   └── eval.py                    # End-to-end evaluator over data/intents.json (>=25 or all 40)
@@ -535,7 +587,7 @@ stateDiagram-v2
 | `GET /api/v1/cart`, `POST /api/v1/cart/items`, `PATCH/DELETE /api/v1/cart/items/{dish_id}`, `DELETE /api/v1/cart` | User | Cart CRUD (any mutation invalidates pending `order_previews`) |
 | `POST /api/v1/orders/preview`, `POST /api/v1/orders` | User | Preview (issue `confirmation_id`) & atomic place |
 | `GET /api/v1/orders`, `GET /api/v1/orders/{id}`, `POST /api/v1/orders/{id}/cancel` | User | List, track, cancel |
-| `POST /api/v1/chat`, `POST /api/v1/chat/confirm` | User | Deterministic Genie pipeline & explicit UI confirm |
+| `POST /api/v1/chat`, `POST /api/v1/chat/stream`, `POST /api/v1/chat/confirm` | User | Sync Genie turn, SSE streaming turn (commit-before-EOF HV warning), explicit UI confirm |
 | `GET /api/v1/conversations`, `GET /api/v1/conversations/{id}` | User | Persisted chat history & trace metadata |
 
 ---
@@ -585,7 +637,9 @@ Transport: **Streamable HTTP** via official `mcp` Python SDK (`FastMCP`), mounte
 - `test_extraction_schemas.py`: Valid JSON parsing, markdown-fence/`<think>` stripping, extra-field rejection, single bounded repair retry, fallback on persistent invalid JSON.
 - `test_intent_router.py`: All 12 intents, context resolution (`"Show me the menu"`, `"Make it three"`), duplicate-name ambiguity, profile/utterance constraint fusion, `"Place my order"` preview-first enforcement.
 - `test_commerce_api.py` & `test_confirmations.py`: Closed restaurant (`R013`), city mismatch, mixed-restaurant conflict, pricing/ETA, lifecycle/cancel, cart mutation invalidating preview, expiry, single-use replay, `>₹2,000` gate, concurrent double-submit race test.
-- `test_mcp_tools.py`: All **8** tools over real Streamable HTTP MCP client, **401 rejection without JWT**, full `R001`/`D0001` commerce cycle.
+- `test_mcp_tools.py` & `test_phase_c.py`: All **9** tools over real Streamable HTTP MCP client, **401 rejection without JWT**, full `R001`/`D0001` commerce cycle, atomic `swap_cart_item`, and `max_eta_minutes` filter boundaries.
+- `test_chat_streaming.py`: **8** SSE tests covering event ordering/monotonic IDs/redaction/persistence parity, auth/CSRF/404 isolation, LLM timeout & single-use replay safety, failed ASGI `send()` & `http.disconnect`, 5× zero-poll HV warning→confirm race check, sanitized unexpected exceptions, deterministic terminal-vs-EOF ordering & security headers, and `SQLAlchemyError` rollback/fail-closed logging.
+- `test_order_lifecycle.py` & `test_api_contracts.py`: Exact `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` transitions, concurrency idempotency, migration upgrade/downgrade, and REST/frontend DTO contract parity.
 - `test_guardrails.py`: Diet/allergen blocking, all 3 prompt-injection classes, empty city-cuisine honesty checks.
 
 ---
@@ -611,8 +665,8 @@ Transport: **Streamable HTTP** via official `mcp` Python SDK (`FastMCP`), mounte
 
 - **Single-process auth rate limiter:** In-memory sliding window protects one worker; multi-worker/replica production deployments should add ingress/CDN or Redis rate limiting.
 - **No JWT revocation list:** Tokens remain valid until expiry (`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`). Use shorter TTLs in high-security deployments.
-- **No distributed 2PC:** `/mcp` tool mutations and REST-side message/context persistence commit independently. Recovery relies on authoritative PostgreSQL state plus `reconcile_conversation_context()`.
-- **Local vs cloud inference:** Ollama `qwen3:4b` runs locally (observed ~12–17s median/turn across runs, `$0.00` external API cost, unmeasured local compute); production must configure a hosted structured-JSON provider (`LLM_PROVIDER=openai_compat`).
-- **Good-to-have items:** Redacted tool traces (`mcp_calls[]` & `extracted_intent`) are implemented in API, DB, and UI (`G1 partial`), while response token streaming, past-order preference memory (`G2`), and SSE/WebSocket live order tracking (`G3`) are **not** implemented.
-- **Browser walkthrough verification:** Automated Playwright/`chrome_devtools` walkthrough is blocked locally by Node `v20.14.0` (`chrome-devtools-mcp` requires Node `>= 20.19.0` LTS); manual browser verification remains on the release checklist.
+- **No distributed 2PC / abort rollback:** `/mcp` tool mutations and REST-side message/context persistence commit independently, and aborting a browser stream (`Stop` or switching conversations) does not roll back an already-dispatched MCP mutation. Recovery relies on authoritative PostgreSQL state plus `reconcile_conversation_context()`.
+- **Local vs cloud inference:** Ollama `qwen3:4b` runs locally (observed ~12–17s median/turn across runs, `$0.00` external API cost, unmeasured local compute); production must configure a hosted structured-JSON provider (`LLM_PROVIDER=openai_compat`), which has **not** been live-tested yet.
+- **Deterministic SSE vs LLM token streaming:** `POST /api/v1/chat/stream` streams live progress, redacted tool calls, and **chunked deterministic template response text** (`G1 complete` for deterministic streaming); raw LLM token streaming, past-order preference memory (`G2`), and SSE/WebSocket live order tracking (`G3`) are **not** implemented.
+- **Browser verification & automated frontend tests:** Browser walkthroughs passed in Phases E, F, J2.1, J3, and K via `chrome-devtools-standalone` (after Node upgrade past `20.19.0`; Phase F used a temporary process-only `LLM_TIMEOUT_SECONDS=30` override, where 5/9 turns exceeded 15s and 0/9 timed out at 30s, p95 `27,360 ms`). Automated frontend unit/E2E tests (Vitest/Playwright) do not exist yet.
 - **Dataset redistribution:** `data/` is excluded from Git and the Docker image pending redistribution permission verification.
