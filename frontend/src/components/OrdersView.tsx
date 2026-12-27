@@ -23,6 +23,9 @@ export function OrdersView({ refreshToken }: Props) {
       if (selected) {
         const updated = await api.trackOrder(selected.order_id);
         setSelected(updated);
+        setOrders((prev) =>
+          prev.map((o) => (o.order_id === updated.order_id ? updated : o))
+        );
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not load orders.");
@@ -41,6 +44,9 @@ export function OrdersView({ refreshToken }: Props) {
     try {
       const detail = await api.trackOrder(orderId);
       setSelected(detail);
+      setOrders((prev) =>
+        prev.map((o) => (o.order_id === detail.order_id ? detail : o))
+      );
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not track order.");
     }
