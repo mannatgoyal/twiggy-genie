@@ -25,6 +25,10 @@ pgdata/
 reports/
 *.log
 
+# Private dataset & TypeScript build cache
+data/
+frontend/tsconfig.tsbuildinfo
+
 # OS / Editor
 .DS_Store
 Thumbs.db

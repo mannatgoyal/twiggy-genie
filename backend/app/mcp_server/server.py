@@ -1,4 +1,4 @@
-"""FastMCP Streamable HTTP server exposing exactly the 8 approved commerce tools.
+"""FastMCP Streamable HTTP server exposing exactly the 9 approved commerce tools.
 
 All tools:
 - Require a valid Bearer JWT enforced by `MCPBearerAuthASGIApp` (and re-checked
@@ -50,7 +50,7 @@ from app.services import cart as cart_service
 from app.services import catalog as catalog_service
 from app.services import orders as order_service
 
-# Ordered exact catalog of the 8 approved MCP tools.
+# Ordered exact catalog of the 9 approved MCP tools.
 _TOOL_SPECS: tuple[tuple[str, str, type], ...] = (
     (
         "search_restaurants",

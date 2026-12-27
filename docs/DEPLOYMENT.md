@@ -9,7 +9,7 @@ Deploy **one Dockerized FastAPI web service** (Render, Railway, or Fly.io) backe
 - The multi-stage `Dockerfile` builds `frontend/dist` and serves:
   - `/` — React/Vite SPA
   - `/api/v1/*` — Authenticated REST API
-  - `/mcp` — JWT-authenticated FastMCP Streamable HTTP server (all 8 tools)
+  - `/mcp` — JWT-authenticated FastMCP Streamable HTTP server (all 9 tools)
   - `/health` — Liveness + PostgreSQL ping (`200` healthy / `503` degraded)
 - **Do not assume local Ollama is available in cloud production.** Startup validation (`validate_production_safety()`) intentionally **refuses to boot** when `APP_ENV=production` with loopback Ollama (`127.0.0.1` / `localhost`).
 

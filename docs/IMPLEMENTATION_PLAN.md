@@ -30,7 +30,7 @@
 - **Done when:** Postgres 16 starts cleanly, `GET /health` returns `{ "status": "ok", "db": "ok" }`, and `pytest` runs.
 
 ### Phase 1 — Database Models, Migrations, Dataset Seeding & Integrity Tests
-- Implement SQLAlchemy 2.0 ORM models per [ARCHITECTURE.md](file:///c:/Users/manna/Projects/twiggy-genie/docs/ARCHITECTURE.md):
+- Implement SQLAlchemy 2.0 ORM models per [ARCHITECTURE.md](ARCHITECTURE.md):
   - `restaurants`, `dishes` (no `UNIQUE(restaurant_id, name)`; `spice_level` `0..5`; `price_band` `1..4`), `allergens`, `dish_allergens`.
   - `users`, `user_allergens`, `user_addresses`, `carts`, `cart_items`.
   - `order_previews` (including `invalidated_at`), `orders`, `order_items`, `order_status_events`.

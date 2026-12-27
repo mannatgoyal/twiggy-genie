@@ -127,6 +127,37 @@ Reports are written to gitignored `reports/eval_latest.json` and `reports/eval_l
 | **G2** | Preference Memory from Past Orders | **Absent** | Not implemented |
 | **G3** | SSE/WebSocket Live Order Tracking | **Absent** | Not implemented (on-demand tracking fetch only) |
 
+## REST Endpoints & Order Lifecycle
+
+All `/api/v1/*` endpoints below require auth (Bearer JWT or `HttpOnly` cookie with Origin/Referer CSRF validation on mutations) except `/api/v1/auth/register`, `/api/v1/auth/login`, `/api/v1/auth/logout`, and `/health`.
+
+| Group | Method & Path | Purpose |
+|---|---|---|
+| **Health / MCP** | `GET /health` | Liveness + PostgreSQL `SELECT 1` (`200`/`503`) |
+| | `POST /mcp` | Streamable HTTP FastMCP endpoint (9 tools, strict Bearer JWT only) |
+| **Auth** | `POST /api/v1/auth/register` (`201`) | Register user (rate-limited; sets `HttpOnly` cookie + returns JWT) |
+| | `POST /api/v1/auth/login` | Login (rate-limited; sets `HttpOnly` cookie + returns JWT) |
+| | `POST /api/v1/auth/logout` | Clear session cookie |
+| **Profile & Addresses** | `GET /api/v1/me`, `PATCH /api/v1/me` | Read/update profile (city, diet, allergens, default budget) |
+| | `GET /api/v1/addresses`, `POST /api/v1/addresses` (`201`) | List/create delivery addresses |
+| | `PATCH /api/v1/addresses/{address_id}`, `DELETE /api/v1/addresses/{address_id}` (`204`) | Update/delete address (`409` if referenced by active preview) |
+| **Catalog** | `GET /api/v1/restaurants` | Filter by cuisine, price band, rating, open status, `max_eta_minutes` |
+| | `GET /api/v1/restaurants/{restaurant_id}/menu` | Safety-filtered menu (excludes diet/allergen conflicts) |
+| **Cart** | `GET /api/v1/cart`, `DELETE /api/v1/cart` | View/clear authenticated user's cart |
+| | `POST /api/v1/cart/items` | Add item (`mode="add"` or `"set"`; invalidates pending previews) |
+| | `PATCH /api/v1/cart/items/{dish_id}`, `DELETE /api/v1/cart/items/{dish_id}` | Update quantity / remove item (invalidates pending previews) |
+| | `POST /api/v1/cart/swap` | Atomic same-restaurant swap enforcing diet/allergen/spice rules |
+| **Orders** | `POST /api/v1/orders/preview` | Validate cart & issue hashed 5-min single-use `confirmation_id` |
+| | `POST /api/v1/orders` (`201`) | Redeem `confirmation_id` (enforces `>₹2,000` high-value flag) |
+| | `GET /api/v1/orders`, `GET /api/v1/orders/{order_ref}` | List / track orders by UUID or `order_code` |
+| | `POST /api/v1/orders/{order_ref}/cancel` | Cancel order (allowed in `PLACED` or `ACCEPTED` only) |
+| **Chat** | `POST /api/v1/chat`, `POST /api/v1/chat/confirm` (`201`) | Multi-turn Genie orchestration & explicit preview confirmation |
+| | `GET /api/v1/conversations`, `POST /api/v1/conversations` (`201`), `GET /api/v1/conversations/{conversation_id}` | List/create/read user-scoped conversations |
+
+**Simulated Order Lifecycle (`orders.status` + persistent `order_status_events`):**
+
+`PLACED` (`t=0`) → `ACCEPTED` (`+1m`) → `PREPARING` (`+3m`) → `OUT_FOR_DELIVERY` (`+max(3, min(eta, max(5, eta-10)))m`) → `DELIVERED` (`+eta m`). `CANCELLED` is a separate terminal state allowed only while `PLACED` or `ACCEPTED`.
+
 ## Verification Commands
 
 ```powershell
@@ -149,10 +180,19 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the single-container Docker (`D
 - **Development assistant (Antigravity):** Used for architecture drafting, repository scaffolding, SQLAlchemy/Alembic migration generation, deterministic router/service/MCP implementation, React SPA scaffolding, automated test authoring, compliance audits, and documentation updates. All generated code was verified via automated pytest suites, Alembic drift checks, TypeScript typechecks, Vite production builds, Docker container probes, and live Ollama evaluations.
 - **Runtime inference model (`qwen3:4b` via Ollama locally):** Used strictly for **schema-constrained JSON intent & constraint extraction** (never native tool calling, never SQL/DB access, never authorization or safety enforcement). Production deployments support swapping to a hosted structured-JSON `openai_compat` provider via environment variables.
 
+## Browser Verification (Phases E & F)
+
+- **Phase E (full browser walkthrough via `chrome-devtools-standalone`, Chrome `159.0.8154.113`):** Passed Journeys A–F (auth/`HttpOnly` cookie session, discovery & closed-restaurant blocking `R013`, menu safety exclusion, cart math, preview invalidation, `>₹2,000` high-value gate, single-use confirmation replay rejection, exact `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` lifecycle, cancellation boundaries, and multi-turn Genie Chat). Caught and fixed a stale order-list status badge in `OrdersView.tsx` (`4ec85c9`).
+- **Phase F (targeted conversational reliability retest, local Ollama `qwen3:4b`, `n=9`):** Tested 7 core multi-turn flows plus Injection A (`221B Baker Street` bypass attempt) and Injection B (`R007` false-availability sabotage fixture) under a **temporary process-only `LLM_TIMEOUT_SECONDS=30`** runtime override (**not** a production default; `config.py`/`.env.example` remain `15`).
+  - **5/9** turns exceeded the default 15 seconds (`15.6s`, `22.7s`, `25.4s`, `26.6s`, `27.4s`).
+  - **0/9** timed out at the temporary 30-second timeout (`9/9` passed; both injections reached model extraction and were safely contained).
+  - Observed latency: **mean `18,502 ms`**, **median `15,643 ms`**, **p95 `27,360 ms`** (max of `n=9`).
+
 ## Known Limitations & Unimplemented Features
 
 - **Unimplemented good-to-have items:** Response token streaming (`G1` partial), preference memory from past orders (`G2`), and SSE/WebSocket live order tracking (`G3`).
-- **Automated browser walkthrough pending:** `chrome-devtools-mcp` requires Node.js ≥ `20.19.0` LTS (local machine has `v20.14.0`); live visual walkthrough should be completed before final submission.
+- **Local Ollama timeout headroom:** Default `LLM_TIMEOUT_SECONDS=15` is tight for local `qwen3:4b` (5/9 Phase F turns exceeded 15s, p95 `27,360 ms`). Set `LLM_TIMEOUT_SECONDS=30` (as in `docker-compose.yml` full profile) only as a local Ollama override, or use a faster hosted `openai_compat` model in production.
+- **Minor UI polish items:** `BrowseView` does not expose `min_rating`, `max_eta_minutes`, or `city` override controls (supported on REST/MCP APIs); `LLM_TIMEOUT` clears the inline `ConfirmationCard` in `ChatView` (server preview remains unaffected until expiry/mutation); same-timestamp chat rows lack a secondary tie-breaker sort on reload; `CartView` relies on local React state until refresh/mutation after external tab updates.
 - **Single-process auth rate limiter:** In-memory sliding window protects one worker only; multi-worker production should add gateway/CDN or Redis rate limiting.
 - **No JWT revocation list:** Tokens stay valid until expiry (`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`).
 - **No distributed 2PC:** `/mcp` tool commits and REST message/context commits are independent; recovery relies on PostgreSQL state reconciliation.
