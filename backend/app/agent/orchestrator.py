@@ -18,7 +18,9 @@ Request lifecycle:
 
 from __future__ import annotations
 
+import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -55,16 +57,82 @@ from app.models.users import User
 from app.services import orders as order_service
 
 
+EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+_SENSITIVE_KEYS = frozenset(
+    {
+        "confirmation_id",
+        "token_hash",
+        "access_token",
+        "jwt",
+        "bearer_token",
+        "authorization",
+        "password",
+    }
+)
+
+
 def _redact_sensitive_fields(obj: Any) -> Any:
-    """Recursively strip plaintext confirmation tokens before DB trace persistence."""
+    """Recursively strip plaintext confirmation tokens and secrets before emission/persistence."""
     if isinstance(obj, dict):
         return {
-            k: ("[REDACTED]" if k in ("confirmation_id", "token_hash", "access_token") else _redact_sensitive_fields(v))
+            k: ("[REDACTED]" if k.lower() in _SENSITIVE_KEYS else _redact_sensitive_fields(v))
             for k, v in obj.items()
         }
     if isinstance(obj, list):
         return [_redact_sensitive_fields(item) for item in obj]
     return obj
+
+
+def _summarize_tool_result(tool_name: str, env: dict[str, Any]) -> str:
+    """Produce a concise, non-sensitive summary string for live tool_result events."""
+    if not env.get("ok"):
+        err = env.get("error") or {}
+        code = str(err.get("code") or "TOOL_ERROR")
+        return f"Failed ({code})"
+    data = env.get("data") or {}
+    if tool_name == "search_restaurants":
+        return f"Found {len(data.get('restaurants') or [])} restaurant(s)"
+    if tool_name == "get_menu":
+        return f"Loaded {len(data.get('dishes') or [])} dish(es)"
+    if tool_name == "add_to_cart":
+        return f"Cart updated ({data.get('item_count', 0)} item(s))"
+    if tool_name == "swap_cart_item":
+        return "Cart item swapped"
+    if tool_name == "view_cart":
+        return f"Cart loaded ({data.get('item_count', 0)} item(s))"
+    if tool_name == "preview_order":
+        return f"Preview ready (₹{data.get('total_amount')})"
+    if tool_name == "place_order":
+        return f"Order placed ({data.get('order_code')})"
+    if tool_name == "track_order":
+        return f"Order status: {data.get('status')}"
+    if tool_name == "cancel_order":
+        return f"Order cancelled ({data.get('order_code')})"
+    return "Completed"
+
+
+def chunk_response_text(text: str, max_chars: int = 40) -> list[str]:
+    """Split deterministic response text into small readable chunks preserving exact text."""
+    if not text:
+        return []
+    tokens = re.findall(r"\S+\s*|\s+", text)
+    chunks: list[str] = []
+    buf = ""
+    for tok in tokens:
+        if buf and len(buf) + len(tok) > max_chars:
+            chunks.append(buf)
+            buf = tok
+        else:
+            buf += tok
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+async def _emit(on_event: EventCallback | None, event_type: str, payload: dict[str, Any]) -> None:
+    if on_event is not None:
+        await on_event(event_type, payload)
 
 
 def _get_active_preview_metadata(
@@ -105,7 +173,7 @@ class HighValueWarningDelivery:
 
 @dataclass(frozen=True)
 class ChatTurnOutput:
-    """Structured result returned by `/api/v1/chat`."""
+    """Structured result returned by `/api/v1/chat` and `/api/v1/chat/stream`."""
 
     conversation_id: str
     response_text: str
@@ -118,6 +186,8 @@ class ChatTurnOutput:
     requires_confirmation: bool
     requires_high_value_confirm: bool
     deferred_hv_warning: HighValueWarningDelivery | None = None
+    user_message_id: str | None = None
+    assistant_message_id: str | None = None
 
 
 def persist_delivered_high_value_warning(delivery: HighValueWarningDelivery) -> None:
@@ -218,9 +288,12 @@ async def handle_chat_turn(
     mcp_bridge: HTTPMCPBridge,
     llm_provider: LLMProvider,
     conversation_id: uuid.UUID | None = None,
+    on_event: EventCallback | None = None,
 ) -> ChatTurnOutput:
     """Execute one complete conversational turn over real `/mcp` and PostgreSQL."""
     settings = get_settings()
+    user_msg_id = uuid.uuid4()
+    assistant_msg_id = uuid.uuid4()
 
     if conversation_id is not None:
         conv = get_owned_conversation(db, user, conversation_id)
@@ -228,10 +301,26 @@ async def handle_chat_turn(
         title = message.strip()[:60] or "New conversation"
         conv = create_conversation(db, user, title=title)
 
+    await _emit(
+        on_event,
+        "message_start",
+        {
+            "conversation_id": str(conv.id),
+            "user_message_id": str(user_msg_id),
+            "assistant_message_id": str(assistant_msg_id),
+            "timestamp": datetime.now(UTC).isoformat(),
+        },
+    )
+
     # 1. Reconcile context against live PostgreSQL state.
     ctx = load_conversation_context(db, user, conv.id, reconcile=True)
 
     # 2. Fetch live cart snapshot via authenticated MCP `view_cart`.
+    await _emit(
+        on_event,
+        "status",
+        {"stage": "loading_cart", "label": "Checking your cart…"},
+    )
     cart_env = await mcp_bridge.execute_tool("view_cart", {}, bearer_jwt=bearer_jwt)
     if not cart_env.get("ok"):
         err = cart_env.get("error") or {}
@@ -243,6 +332,11 @@ async def handle_chat_turn(
     cart_snapshot = CartSnapshot.from_cart_view(cart_env["data"])
 
     # 3. Extract explicit utterance intent (zero profile defaults, zero tokens).
+    await _emit(
+        on_event,
+        "status",
+        {"stage": "extracting_intent", "label": "Understanding your request…"},
+    )
     extraction = await extract_intent(
         llm_provider,
         message,
@@ -257,6 +351,11 @@ async def handle_chat_turn(
     )
 
     # 5. Deterministic Phase 4 routing.
+    await _emit(
+        on_event,
+        "status",
+        {"stage": "routing", "label": "Validating safety rules and route…"},
+    )
     profile_snapshot = UserProfileSnapshot.from_user_model(user)
     decision: RoutingDecision = route_intent(
         extraction,
@@ -278,6 +377,11 @@ async def handle_chat_turn(
     next_ctx = ctx
 
     if decision.action_kind == "confirm_order" and decision.pending_confirmation is not None:
+        await _emit(
+            on_event,
+            "status",
+            {"stage": "confirming", "label": "Confirming your pending order…"},
+        )
         pc = decision.pending_confirmation
         try:
             order_result = order_service.confirm_pending_preview_for_user(
@@ -296,10 +400,58 @@ async def handle_chat_turn(
             error_code = exc.code
             error_message = exc.message
     elif decision.tool_calls:
+        await _emit(
+            on_event,
+            "status",
+            {
+                "stage": "executing_tools",
+                "label": f"Running {len(decision.tool_calls)} MCP tool(s)…",
+            },
+        )
+
+        async def _on_tool_start(
+            call_index: int,
+            tool_name: str,
+            safe_args: dict[str, Any],
+            read_only: bool,
+        ) -> None:
+            await _emit(
+                on_event,
+                "tool_start",
+                {
+                    "call_index": call_index,
+                    "tool_name": tool_name,
+                    "arguments": _redact_sensitive_fields(safe_args),
+                    "read_only": read_only,
+                },
+            )
+
+        async def _on_tool_result(
+            call_index: int,
+            tool_name: str,
+            env: dict[str, Any],
+            read_only: bool,
+        ) -> None:
+            err = env.get("error") or {}
+            await _emit(
+                on_event,
+                "tool_result",
+                {
+                    "call_index": call_index,
+                    "tool_name": tool_name,
+                    "ok": bool(env.get("ok")),
+                    "error_code": str(err.get("code")) if not env.get("ok") and err.get("code") else None,
+                    "read_only": read_only,
+                    "summary": _summarize_tool_result(tool_name, env),
+                },
+            )
+
         dispatched = await dispatch_decision(
             decision,
             mcp_bridge,
             bearer_jwt=bearer_jwt,
+            on_tool_start=_on_tool_start if on_event is not None else None,
+            on_tool_result=_on_tool_result if on_event is not None else None,
         )
         tool_results = dispatched.tool_results
         if dispatched.ok:
@@ -362,13 +514,20 @@ async def handle_chat_turn(
     extracted_dict = extraction.result.model_dump(mode="json")
 
     # Persist messages + updated context cleanly in one transaction.
+    await _emit(
+        on_event,
+        "status",
+        {"stage": "persisting", "label": "Saving conversation…"},
+    )
     user_msg = Message(
+        id=user_msg_id,
         conversation_id=conv.id,
         role="user",
         content=message.strip(),
         extracted_intent=extracted_dict,
     )
     assistant_msg = Message(
+        id=assistant_msg_id,
         conversation_id=conv.id,
         role="assistant",
         content=response_text,
@@ -408,6 +567,8 @@ async def handle_chat_turn(
             or (pending_confirmation_card or {}).get("requires_high_value_confirm", False)
         ),
         deferred_hv_warning=deferred_hv,
+        user_message_id=str(user_msg_id),
+        assistant_message_id=str(assistant_msg_id),
     )
 
 

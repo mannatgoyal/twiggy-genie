@@ -9,7 +9,10 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.requests import Request as StarletteRequest
 from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api import addresses, auth, cart, chat, orders, profile, restaurants
 from app.config import get_settings
@@ -54,7 +57,7 @@ def create_app(
             allow_headers=["Authorization", "Content-Type"],
         )
 
-    def _extract_request_origin(request: Request) -> str | None:
+    def _extract_request_origin(request: StarletteRequest) -> str | None:
         origin = request.headers.get("origin")
         if origin and origin.strip():
             return origin.strip().rstrip("/")
@@ -65,58 +68,74 @@ def create_app(
                 return f"{parts.scheme}://{parts.netloc}"
         return None
 
-    @app.middleware("http")
-    async def csrf_and_security_headers_middleware(request: Request, call_next):
-        # CSRF protection for cookie-authenticated state-changing REST requests.
-        # Bearer-authenticated requests take strict precedence and bypass cookie CSRF.
-        # `/mcp` already rejects cookie auth strictly with 401.
-        is_credential_endpoint = request.url.path in {
-            "/api/v1/auth/register",
-            "/api/v1/auth/login",
-        }
-        if (
-            request.method in {"POST", "PUT", "PATCH", "DELETE"}
-            and request.url.path != "/mcp"
-            and not request.url.path.startswith("/mcp/")
-            and request.headers.get("authorization") is None
-            and request.cookies.get(settings.auth_cookie_name)
-        ):
-            req_origin = _extract_request_origin(request)
-            allowed = {o.rstrip("/") for o in settings.parse_cors_origins()}
-            host = request.headers.get("host")
-            if host:
-                allowed.add(f"{request.url.scheme}://{host}")
-            # On public credential endpoints (/login, /register), reject untrusted Origin/Referer
-            # when present, while allowing cookie-jar API clients without Origin.
-            # On all cookie-authenticated endpoints, require a trusted Origin or Referer.
-            origin_invalid = (
-                (req_origin is not None and req_origin not in allowed)
-                if is_credential_endpoint
-                else (not req_origin or req_origin not in allowed)
-            )
-            if origin_invalid:
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "ok": False,
-                        "error": {
-                            "code": "CSRF_ORIGIN_DENIED",
-                            "message": "Untrusted or missing Origin for cookie-authenticated request.",
-                            "details": {},
-                        },
-                    },
-                    headers={
-                        "X-Content-Type-Options": "nosniff",
-                        "X-Frame-Options": "DENY",
-                        "Referrer-Policy": "strict-origin-when-cross-origin",
-                    },
-                )
+    class _CSRFAndSecurityHeadersMiddleware:
+        """Pure-ASGI CSRF + security-headers middleware.
 
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        return response
+        Avoids Starlette BaseHTTPMiddleware buffering/synthetic http.disconnect so
+        SSE responses observe real ASGI send()/receive() completion deterministically.
+        """
+
+        def __init__(self, asgi_app: ASGIApp) -> None:
+            self._app = asgi_app
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] != "http":
+                await self._app(scope, receive, send)
+                return
+
+            request = StarletteRequest(scope)
+            is_credential_endpoint = request.url.path in {
+                "/api/v1/auth/register",
+                "/api/v1/auth/login",
+            }
+            if (
+                request.method in {"POST", "PUT", "PATCH", "DELETE"}
+                and request.url.path != "/mcp"
+                and not request.url.path.startswith("/mcp/")
+                and request.headers.get("authorization") is None
+                and request.cookies.get(settings.auth_cookie_name)
+            ):
+                req_origin = _extract_request_origin(request)
+                allowed = {o.rstrip("/") for o in settings.parse_cors_origins()}
+                host = request.headers.get("host")
+                if host:
+                    allowed.add(f"{request.url.scheme}://{host}")
+                origin_invalid = (
+                    (req_origin is not None and req_origin not in allowed)
+                    if is_credential_endpoint
+                    else (not req_origin or req_origin not in allowed)
+                )
+                if origin_invalid:
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={
+                            "ok": False,
+                            "error": {
+                                "code": "CSRF_ORIGIN_DENIED",
+                                "message": "Untrusted or missing Origin for cookie-authenticated request.",
+                                "details": {},
+                            },
+                        },
+                        headers={
+                            "X-Content-Type-Options": "nosniff",
+                            "X-Frame-Options": "DENY",
+                            "Referrer-Policy": "strict-origin-when-cross-origin",
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+            async def _send_with_security_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    headers = MutableHeaders(scope=message)
+                    headers.setdefault("X-Content-Type-Options", "nosniff")
+                    headers.setdefault("X-Frame-Options", "DENY")
+                    headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+                await send(message)
+
+            await self._app(scope, receive, _send_with_security_headers)
+
+    app.add_middleware(_CSRFAndSecurityHeadersMiddleware)
 
     @app.exception_handler(AppError)
     async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:

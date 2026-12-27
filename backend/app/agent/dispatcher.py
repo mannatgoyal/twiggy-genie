@@ -8,6 +8,7 @@ validated Pydantic arguments before leaving the router layer.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -60,6 +61,8 @@ async def dispatch_decision(
     executor: ToolExecutor,
     *,
     bearer_jwt: str | None,
+    on_tool_start: Callable[[int, str, dict[str, Any], bool], Awaitable[None]] | None = None,
+    on_tool_result: Callable[[int, str, dict[str, Any], bool], Awaitable[None]] | None = None,
 ) -> DispatchResult:
     """Validate JWT and tool specs, then execute each planned tool call sequentially."""
     if not decision.tool_calls:
@@ -68,7 +71,7 @@ async def dispatch_decision(
     token = _verify_caller_jwt(bearer_jwt)
     results: list[dict[str, Any]] = []
 
-    for call in decision.tool_calls:
+    for call_index, call in enumerate(decision.tool_calls):
         if call.tool_name not in ALLOWED_MCP_TOOLS:
             return DispatchResult(
                 decision=decision,
@@ -78,6 +81,8 @@ async def dispatch_decision(
                 error_message=f"Tool {call.tool_name!r} is not permitted.",
             )
         safe_args = _sanitize_and_validate_call(call)
+        if on_tool_start is not None:
+            await on_tool_start(call_index, call.tool_name, safe_args, call.read_only)
         try:
             env = await executor.execute_tool(
                 call.tool_name,
@@ -85,6 +90,16 @@ async def dispatch_decision(
                 bearer_jwt=token,
             )
         except Exception as exc:
+            err_env: dict[str, Any] = {
+                "ok": False,
+                "error": {
+                    "code": "TOOL_EXECUTION_ERROR",
+                    "message": "Tool execution failed.",
+                    "details": {},
+                },
+            }
+            if on_tool_result is not None:
+                await on_tool_result(call_index, call.tool_name, err_env, call.read_only)
             return DispatchResult(
                 decision=decision,
                 tool_results=results,
@@ -92,6 +107,8 @@ async def dispatch_decision(
                 error_code="TOOL_EXECUTION_ERROR",
                 error_message=str(exc),
             )
+        if on_tool_result is not None:
+            await on_tool_result(call_index, call.tool_name, env, call.read_only)
         results.append(
             {
                 "tool_name": call.tool_name,
