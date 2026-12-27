@@ -5,15 +5,21 @@ import { ConfirmationCard } from "./ConfirmationCard";
 
 interface Props {
   cart: CartView | null;
+  cartLoading?: boolean;
+  cartError?: string | null;
   addresses: UserAddress[];
   onCartChanged: () => Promise<void>;
+  onCartUpdated?: (nextCart: CartView) => void;
   onOrderPlaced: (order: OrderSummary) => Promise<void>;
 }
 
 export function CartViewPanel({
   cart,
+  cartLoading = false,
+  cartError = null,
   addresses,
   onCartChanged,
+  onCartUpdated,
   onOrderPlaced,
 }: Props) {
   const [selectedAddressId, setSelectedAddressId] = useState<string>("");
@@ -29,14 +35,18 @@ export function CartViewPanel({
     }
   }, [addresses, selectedAddressId]);
 
-  const mutate = async (fn: () => Promise<unknown>) => {
+  const mutate = async (fn: () => Promise<CartView>) => {
     setError(null);
     setLoading(true);
     // Any cart modification invalidates pending previews server-side.
     setPreview(null);
     try {
-      await fn();
-      await onCartChanged();
+      const updated = await fn();
+      if (onCartUpdated) {
+        onCartUpdated(updated);
+      } else {
+        await onCartChanged();
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Cart update failed.");
     } finally {
@@ -78,13 +88,42 @@ export function CartViewPanel({
   if (!cart || cart.items.length === 0) {
     return (
       <div className="rounded-xl border border-stone-200 bg-white p-10 text-center text-stone-500">
-        Your cart is empty. Browse restaurants or ask Twiggy Genie to add dishes.
+        {cartError ? (
+          <div className="space-y-3">
+            <p className="text-sm text-amber-800">{cartError}</p>
+            <button
+              type="button"
+              disabled={cartLoading}
+              onClick={() => void onCartChanged()}
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+            >
+              Retry
+            </button>
+          </div>
+        ) : cartLoading ? (
+          "Loading cart…"
+        ) : (
+          "Your cart is empty. Browse restaurants or ask Twiggy Genie to add dishes."
+        )}
       </div>
     );
   }
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
+      {cartError && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+          <span>{cartError} Showing last synced cart.</span>
+          <button
+            type="button"
+            disabled={cartLoading}
+            onClick={() => void onCartChanged()}
+            className="shrink-0 rounded border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       <div className="rounded-xl border border-stone-200 bg-white p-5 shadow-sm">
         <div className="mb-3 flex items-center justify-between border-b border-stone-200 pb-3">
           <div>

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, api } from "../api/client";
 import type {
+  CartView,
   ChatMessage,
   ConversationSummary,
   LiveToolCall,
@@ -8,11 +9,25 @@ import type {
   OrderSummary,
 } from "../types";
 import { ConfirmationCard } from "./ConfirmationCard";
+import { LiveCartPanel } from "./LiveCartPanel";
 
 interface Props {
+  cart: CartView | null;
+  cartLoading: boolean;
+  cartError: string | null;
+  manualCartSeq: number;
   onCartChanged: () => Promise<void>;
+  onCartUpdated: (nextCart: CartView) => void;
   onOrderPlaced: (order: OrderSummary) => Promise<void>;
+  onOpenCartTab: () => void;
 }
+
+const MUTATING_CART_TOOLS = new Set([
+  "add_to_cart",
+  "swap_cart_item",
+  "place_order",
+  "cancel_order",
+]);
 
 const SAMPLE_PROMPTS = [
   "Find vegetarian restaurants in Bengaluru",
@@ -21,7 +36,16 @@ const SAMPLE_PROMPTS = [
   "Make it two",
 ];
 
-export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
+export function ChatView({
+  cart,
+  cartLoading,
+  cartError,
+  manualCartSeq,
+  onCartChanged,
+  onCartUpdated,
+  onOrderPlaced,
+  onOpenCartTab,
+}: Props) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -35,12 +59,15 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
   const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [pendingPreview, setPendingPreview] = useState<OrderPreview | null>(null);
+  const [previewNotice, setPreviewNotice] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const streamConvIdRef = useRef<string | null>(null);
   const streamGenRef = useRef(0);
+  const lastManualCartSeqRef = useRef(manualCartSeq);
 
   const cancelActiveStream = () => {
     streamGenRef.current += 1;
@@ -79,6 +106,7 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
     setLoadingConv(true);
     setError(null);
     setPendingPreview(null);
+    setPreviewNotice(null);
     setConfirmError(null);
     try {
       const detail = await api.getConversation(id);
@@ -116,6 +144,18 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
   }, [messages, pendingPreview, sending, streamText, liveTools]);
 
   useEffect(() => {
+    if (manualCartSeq === lastManualCartSeqRef.current) return;
+    lastManualCartSeqRef.current = manualCartSeq;
+    if (pendingPreview !== null) {
+      setPendingPreview(null);
+      setConfirmError(null);
+      setPreviewNotice(
+        "Cart updated — previous order preview was invalidated. Request a new preview before ordering."
+      );
+    }
+  }, [manualCartSeq, pendingPreview]);
+
+  useEffect(() => {
     return () => {
       streamGenRef.current += 1;
       abortRef.current?.abort();
@@ -132,6 +172,7 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
     setLoadingConv(false);
     setError(null);
     setPendingPreview(null);
+    setPreviewNotice(null);
     setConfirmError(null);
     try {
       const created = await api.createConversation("New conversation");
@@ -173,6 +214,7 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
     const text = (overrideText ?? input).trim();
     if (!text || sending) return;
     setError(null);
+    setPreviewNotice(null);
     setConfirmError(null);
     setSending(true);
     setFinalizing(false);
@@ -245,6 +287,9 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
                 : tc
             );
             setLiveTools(partialTools);
+            if (evt.ok && MUTATING_CART_TOOLS.has(evt.tool_name)) {
+              void onCartChanged();
+            }
           },
           onTextDelta: (evt) => {
             if (!isCurrent()) return;
@@ -291,12 +336,8 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
             ]
       );
 
-      const mutating = turn.mcp_calls.some(
-        (c) =>
-          c.tool_name === "add_to_cart" ||
-          c.tool_name === "swap_cart_item" ||
-          c.tool_name === "place_order" ||
-          c.tool_name === "cancel_order"
+      const mutating = turn.mcp_calls.some((c) =>
+        MUTATING_CART_TOOLS.has(c.tool_name)
       );
       if (mutating) {
         await onCartChanged();
@@ -403,10 +444,13 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
     }
   };
 
+  const chatBusy = sending || confirming;
+  const cartCount = cart?.item_count ?? 0;
+
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[240px_1fr]">
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[220px_minmax(0,1fr)] xl:grid-cols-[220px_minmax(0,1fr)_310px]">
       {/* Persistent Conversations Sidebar */}
-      <aside className="flex flex-col rounded-xl border border-stone-200 bg-white p-3">
+      <aside className="flex min-w-0 flex-col rounded-xl border border-stone-200 bg-white p-3">
         <button
           type="button"
           onClick={handleNewChat}
@@ -441,8 +485,62 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
         </div>
       </aside>
 
-      {/* Main Chat Panel */}
-      <section className="flex min-h-[70vh] flex-col rounded-xl border border-stone-200 bg-white shadow-sm">
+      {/* Main Chat Column (includes collapsible cart bar/drawer below xl) */}
+      <div className="flex min-w-0 flex-col gap-3">
+        {/* Below xl: non-obstructing collapsible cart bar & inline drawer */}
+        <div className="xl:hidden">
+          <button
+            type="button"
+            aria-expanded={mobileCartOpen}
+            onClick={() => setMobileCartOpen((open) => !open)}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5 text-left text-xs shadow-xs hover:bg-stone-50"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="shrink-0 font-bold text-stone-900">
+                Cart{cartCount > 0 ? ` (${cartCount})` : ""}
+              </span>
+              {cartError && (
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full bg-amber-500"
+                  title="Cart refresh failed; showing last synced state"
+                />
+              )}
+              {cart && cart.items.length > 0 ? (
+                <span className="truncate text-stone-500">
+                  {cart.restaurant_name ?? "Active cart"}
+                </span>
+              ) : (
+                <span className="truncate text-stone-400">Empty</span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {cart && cart.items.length > 0 && (
+                <span className="whitespace-nowrap font-semibold text-stone-900 tabular-nums">
+                  ₹{cart.estimated_total}
+                </span>
+              )}
+              <span className="font-semibold text-orange-600">
+                {mobileCartOpen ? "Hide" : "View"}
+              </span>
+            </div>
+          </button>
+          {mobileCartOpen && (
+            <div className="mt-2">
+              <LiveCartPanel
+                cart={cart}
+                loading={cartLoading}
+                error={cartError}
+                chatBusy={chatBusy}
+                onRetry={onCartChanged}
+                onCartUpdated={onCartUpdated}
+                onOpenCartTab={onOpenCartTab}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Main Chat Panel */}
+        <section className="flex min-w-0 min-h-[70vh] flex-col rounded-xl border border-stone-200 bg-white shadow-sm">
         <div className="flex-1 space-y-3 overflow-y-auto p-4 max-h-[62vh]">
           {loadingConv && (
             <p className="text-center text-sm text-stone-400">
@@ -593,6 +691,12 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
           <div ref={bottomRef} />
         </div>
 
+        {previewNotice && (
+          <div className="mx-4 mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            {previewNotice}
+          </div>
+        )}
+
         {error && (
           <div className="mx-4 mb-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
             {error}
@@ -631,6 +735,21 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
           )}
         </form>
       </section>
+      </div>
+
+      {/* Desktop (xl+): persistent right-side live cart panel */}
+      <div className="hidden xl:block xl:min-w-0">
+        <LiveCartPanel
+          cart={cart}
+          loading={cartLoading}
+          error={cartError}
+          chatBusy={chatBusy}
+          onRetry={onCartChanged}
+          onCartUpdated={onCartUpdated}
+          onOpenCartTab={onOpenCartTab}
+          className="xl:sticky xl:top-20"
+        />
+      </div>
     </div>
   );
 }

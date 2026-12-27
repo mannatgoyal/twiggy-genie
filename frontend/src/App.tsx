@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api, setUnauthorizedHandler } from "./api/client";
+import { useEffect, useRef, useState } from "react";
+import { ApiError, api, setUnauthorizedHandler } from "./api/client";
 import { AuthView } from "./components/AuthView";
 import { BrowseView } from "./components/BrowseView";
 import { CartViewPanel } from "./components/CartView";
@@ -16,17 +16,53 @@ export default function App() {
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("chat");
   const [cart, setCart] = useState<CartView | null>(null);
+  const [cartLoading, setCartLoading] = useState(false);
+  const [cartError, setCartError] = useState<string | null>(null);
+  const [manualCartSeq, setManualCartSeq] = useState(0);
+  const cartFetchGenRef = useRef(0);
   const [addresses, setAddresses] = useState<UserAddress[]>([]);
   const [profileOpen, setProfileOpen] = useState(false);
   const [ordersRefresh, setOrdersRefresh] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
+  const resetCartState = () => {
+    cartFetchGenRef.current += 1;
+    setCart(null);
+    setCartError(null);
+    setCartLoading(false);
+    setManualCartSeq(0);
+  };
+
   const refreshCart = async () => {
+    const reqGen = ++cartFetchGenRef.current;
+    setCartLoading(true);
     try {
-      setCart(await api.getCart());
-    } catch {
-      setCart(null);
+      const next = await api.getCart();
+      if (cartFetchGenRef.current !== reqGen) return;
+      setCart(next);
+      setCartError(null);
+    } catch (err) {
+      if (cartFetchGenRef.current !== reqGen) return;
+      // Preserve last known cart so a failed refresh never masquerades as empty.
+      setCartError(
+        err instanceof ApiError
+          ? err.message
+          : "Could not refresh cart. Showing last synced state."
+      );
+    } finally {
+      if (cartFetchGenRef.current === reqGen) {
+        setCartLoading(false);
+      }
     }
+  };
+
+  const applyCartUpdate = (nextCart: CartView) => {
+    // Invalidate any older in-flight GET /api/v1/cart so it cannot overwrite newer edits.
+    cartFetchGenRef.current += 1;
+    setCart(nextCart);
+    setCartError(null);
+    setCartLoading(false);
+    setManualCartSeq((n) => n + 1);
   };
 
   const refreshAddresses = async () => {
@@ -40,7 +76,7 @@ export default function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setUser(null);
-      setCart(null);
+      resetCartState();
       setAddresses([]);
       setProfileOpen(false);
       setTab("chat");
@@ -83,7 +119,7 @@ export default function App() {
       await api.logout();
     } finally {
       setUser(null);
-      setCart(null);
+      resetCartState();
       setAddresses([]);
       setProfileOpen(false);
       setTab("chat");
@@ -116,7 +152,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-stone-50">
       <header className="sticky top-0 z-30 border-b border-stone-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-500 text-xs font-bold text-white">
               TG
@@ -174,18 +210,24 @@ export default function App() {
       </header>
 
       {toast && (
-        <div className="mx-auto mt-3 max-w-6xl px-4">
+        <div className="mx-auto mt-3 max-w-7xl px-4">
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-800">
             {toast}
           </div>
         </div>
       )}
 
-      <main className="mx-auto max-w-6xl px-4 py-5">
+      <main className="mx-auto max-w-7xl px-4 py-5">
         {tab === "chat" && (
           <ChatView
+            cart={cart}
+            cartLoading={cartLoading}
+            cartError={cartError}
+            manualCartSeq={manualCartSeq}
             onCartChanged={refreshCart}
+            onCartUpdated={applyCartUpdate}
             onOrderPlaced={handleOrderPlaced}
+            onOpenCartTab={() => setTab("cart")}
           />
         )}
         {tab === "browse" && (
@@ -194,8 +236,11 @@ export default function App() {
         {tab === "cart" && (
           <CartViewPanel
             cart={cart}
+            cartLoading={cartLoading}
+            cartError={cartError}
             addresses={addresses}
             onCartChanged={refreshCart}
+            onCartUpdated={applyCartUpdate}
             onOrderPlaced={handleOrderPlaced}
           />
         )}
