@@ -25,7 +25,7 @@
    - `spice_level`: `data/README.md` states `1 to 5`; actual `dishes.json` contains **`0` to `5`** (`430` dishes have `spice_level = 0`, mostly desserts/mild items). Schema and validation must allow `0..5`.
    - `price_band`: `data/README.md` states `1 to 4`; actual `restaurants.json` contains only **`1`, `2`, `3`** (`{1: 29, 2: 56, 3: 35}`). Schema allows `1..4` (`CHECK (price_band BETWEEN 1 AND 4)`) to remain compatible with the README specification.
 3. **Dataset source of truth:** `restaurants.csv`/`restaurants.json` share the exact same 120 IDs, and `dishes.csv`/`dishes.json` share the exact same 3,000 IDs. Seed from the **JSON** files (typed booleans, numbers, arrays—no `;`-splitting ambiguity).
-4. **Cart quantity updates with fixed 8 MCP tools:** Because there is no separate `update_cart_item` tool, `add_to_cart` accepts an explicit `mode: "add" | "set"` (default `"add"`), allowing deterministic quantity updates such as `"make it three"` to execute through the standard authenticated MCP surface.
+4. **Cart edits & atomic swap (9 MCP tools total):** `add_to_cart` accepts an explicit `mode: "add" | "set"` (default `"add"`) for deterministic quantity updates (`"make it three"`). A justified 9th authenticated MCP tool, `swap_cart_item`, was added in Phase C so conversational swaps (`"swap the paneer for something less spicy"`) execute atomically inside one PostgreSQL transaction rather than risking a half-completed remove-then-add across two HTTP calls.
 
 ---
 
@@ -130,7 +130,7 @@ Verified directly against open restaurants (`is_open: true`):
 | Intent-to-tool mapping | Classifies intent enum only | Explicitly maps intent → one or more allowed MCP calls (or clarification/refusal) | Exposes exactly 8 typed tools |
 | Diet, allergen, city, `is_open` | Extracts user-stated preferences | Computes stricter intersection with DB user profile; blocks unsafe requests | Enforces rules inside backend services & SQL |
 | Pricing, ETA, totals, `>₹2,000` | Never computes authoritative prices/ETAs | Server-side calculation from DB prices + Haversine formula | Returns authoritative server figures |
-| Authentication & isolation | Never handles JWTs or `user_id` | Forwards caller's Bearer JWT on every MCP call; checks ownership | Validates JWT middleware on **all 8 tools**; scopes all queries to `current_user.id` |
+| Authentication & isolation | Never handles JWTs or `user_id` | Forwards caller's Bearer JWT on every MCP call; checks ownership | Validates JWT middleware on **all 9 tools** (Bearer only; no cookie fallback); scopes all queries to `current_user.id` |
 | Order confirmation | Never authorizes transactions | Requires separate user confirmation step + `high_value_confirmed` if `>₹2,000` | Validates expiring, single-use, cart-hash-bound `confirmation_id` atomically |
 | Response generation | Optional concise phrasing from sanitized structured facts *(or bypassed by fast template path)* | Builds factual, grounded response payload; guarantees exact IDs/totals/warnings | Returns structured JSON envelopes (`ok`/`error`) |
 
@@ -295,7 +295,8 @@ The Python router (`backend/app/agent/router.py`) owns all execution decisions:
    - `"Find vegetarian restaurants in Bengaluru"` → `search_restaurants(city="Bengaluru", diet="veg", open_only=true)`.
    - `"Show me the menu"` → `get_menu(restaurant_id=context.selected_restaurant_id)` (or clarify if none selected).
    - `"Make it three"` → `view_cart()` → unambiguous single target? `add_to_cart(dish_id, quantity=3, mode="set")`; empty/multi-item? ask `"Which dish should I update to 3?"`.
-   - `"Order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian"` → `search_restaurants` + `get_menu` with stricter filters (`veg`, exclude `peanut`, `spice_level >= 4`, `max_price <= 300`, `max_prep_minutes <= max_total_minutes - 10`), returns top safe options and asks before ordering (never skips preview/confirmation!).
+   - `"Order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian"` → `search_restaurants` with stricter filters (`veg`, exclude `peanut`, `max_price <= 300`, `max_eta_minutes = 30`), returning top safe options and asking before ordering (never skips preview/confirmation!).
+   - `"Swap the paneer for something less spicy"` → `swap_cart_item(old_dish_id=..., less_spicy=true)` atomically inside one transaction; asks one clarifying question listing candidate `dish_id`s if multiple equally suitable replacements tie.
    - `"Place my order"` → **If no active preview:** invokes `preview_order` first and returns the confirmation card (never skips preview!). **If active preview exists:** requires explicit confirmation action (and second confirmation if `total > ₹2,000`).
 4. **Constraint fusion (authoritative profile always wins):**
    - `effective_diet` = stricter of `(user.diet, extracted.dietary_preferences)` (`jain` > `veg` > `egg` > `nonveg`).
@@ -424,7 +425,11 @@ twiggy-genie/
 │   ├── test_confirmations.py
 │   ├── test_extraction_schemas.py # JSON validation, repair retry, fence stripping, out-of-range rejection
 │   ├── test_intent_router.py      # Deterministic routing, context resolution, ambiguity, guardrails
-│   ├── test_mcp_tools.py          # All 8 tools over real MCP HTTP client + JWT enforcement
+│   ├── test_mcp_tools.py          # All 9 tools over real MCP HTTP client + JWT enforcement
+│   ├── test_order_lifecycle.py    # PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED
+│   ├── test_phase_c.py            # Atomic cart swap + max_eta_minutes filter boundaries
+│   ├── test_api_contracts.py      # Locks REST JSON shapes against frontend TS types
+│   ├── test_production_readiness.py # Cookie CSRF, rate limit, CORS, SPA static hosting
 │   └── test_guardrails.py         # Allergen/diet/pricing/ETA/injection resilience
 ├── docker-compose.yml             # postgres:16 + app (optional ollama profile)
 ├── Dockerfile                     # Multi-stage Vite build -> Python FastAPI runtime
@@ -487,8 +492,9 @@ All original IDs and fields from `data/restaurants.json` and `data/dishes.json` 
 ## 12. Authentication, Per-User Isolation & MCP Security
 
 - **Password hashing:** Argon2id (`argon2-cffi`) or bcrypt.
-- **Token format:** Signed JWT (`Authorization: Bearer <token>` for API/MCP/eval + optional `HttpOnly; SameSite=Lax; Secure` cookie for browser UI). Configurable TTL (e.g., `24h` for dev/eval).
-- **All 8 MCP tools require authenticated per-user JWTs.** Requests to `/mcp` without a valid Bearer JWT are rejected (`401 Unauthorized`) by FastMCP auth middleware before any tool executes.
+- **Token format:** Signed JWT (`Authorization: Bearer <token>` for external API, MCP, and eval clients) plus `HttpOnly; SameSite=Lax; Secure` cookie for browser SPA authentication. The SPA stores **no** JWT in `sessionStorage`/`localStorage`.
+- **CSRF protection:** State-changing cookie-authenticated REST requests (`POST`, `PUT`, `PATCH`, `DELETE`) enforce strict `Origin`/`Referer` validation (`403 CSRF_ORIGIN_DENIED`). Bearer-authenticated requests take strict precedence and bypass cookie CSRF. Public credential endpoints (`/login`, `/register`) reject untrusted `Origin`/`Referer` when present.
+- **All 9 MCP tools require authenticated per-user JWTs.** Requests to `/mcp` without a valid Bearer JWT (including cookie-only requests) are rejected (`401 Unauthorized`) by FastMCP auth middleware before any tool executes.
 - **Mandatory user scoping:** Every user-owned query (`user_addresses`, `carts`, `cart_items`, `order_previews`, `orders`, `conversations`, `messages`) filters strictly by `user_id == current_user.id`. Foreign IDs return `404 Not Found` (or `CONFIRMATION_INVALID`).
 - **No `user_id` parameters anywhere:** Neither REST bodies, extraction JSON, nor MCP tool arguments accept a caller-supplied `user_id`.
 
@@ -514,6 +520,7 @@ stateDiagram-v2
 - **Cancellation:** Allowed in `PLACED` and `ACCEPTED`; rejected in `PREPARING`/`OUT_FOR_DELIVERY`/`DELIVERED`/already `CANCELLED` with `ORDER_NOT_CANCELLABLE`.
 - **Simulated progression:** Deterministic elapsed timeline computed from `placed_at` (`PLACED` → `ACCEPTED` +1m → `PREPARING` +3m → `OUT_FOR_DELIVERY` +`max(5, eta_minutes - 10)` → `DELIVERED` +`eta_minutes`), persisted idempotently into `orders.status` and `order_status_events` under `SELECT ... FOR UPDATE` with `UNIQUE(order_id, status)` unless explicitly `CANCELLED`.
 - **Pricing (integers, ₹):** `subtotal = sum(price * qty)`, `delivery_fee = 0 if subtotal >= 500 else 30`, `tax = round(subtotal * 0.05)`, `total_amount = subtotal + delivery_fee + tax`. Always computed server-side.
+- **Total delivery ETA filter (`max_eta_minutes`):** Search computes `estimated_travel_minutes` using Haversine distance from the user's default delivery address (`409 ADDRESS_REQUIRED` if missing, `409 ADDRESS_CITY_MISMATCH` if cross-city) plus `min(Dish.prep_minutes)` across qualifying dishes. Search outputs are explicitly labelled as estimates (`estimated_eta_minutes`), while `preview_order` computes authoritative checkout `eta_minutes`.
 - **ETA (minutes):** `max(prep_minutes) + max(5, ceil(haversine_km(rest, addr) / 25.0 * 60))`.
 
 ### 13.2 REST API Surface (`/api/v1`)
@@ -533,20 +540,21 @@ stateDiagram-v2
 
 ---
 
-## 14. MCP Tool Contracts (All 8 Authenticated Tools at `/mcp`)
+## 14. MCP Tool Contracts (All 9 Authenticated Tools at `/mcp`)
 
-Transport: **Streamable HTTP** via official `mcp` Python SDK (`FastMCP`), mounted at `/mcp`. **All 8 tools require valid `Authorization: Bearer <jwt>`.** Response envelope: `{ "ok": true, "data": ... }` or `{ "ok": false, "error": { "code", "message", "details" } }`.
+Transport: **Streamable HTTP** via official `mcp` Python SDK (`FastMCP`), mounted at `/mcp`. **All 9 tools require valid `Authorization: Bearer <jwt>`.** Response envelope: `{ "ok": true, "data": ... }` or `{ "ok": false, "error": { "code", "message", "details" } }`.
 
 | # | Tool Name | Required Inputs | Optional Inputs | Critical Guards & Behaviour |
 |---|---|---|---|---|
-| 1 | `search_restaurants` | *(none; defaults to `user.city`)* | `city`, `cuisine`, `query`, `open_only` (`true`), `min_rating`, `max_price_band`, `diet`, `exclude_allergens[]`, `limit` (`10`, max `30`) | **JWT required.** Preserves `R001`–`R120`; wraps `description` as `untrusted_description`; enforces stricter profile diet/allergens |
+| 1 | `search_restaurants` | *(none; defaults to `user.city`)* | `city`, `cuisine`, `query`, `open_only` (`true`), `min_rating`, `max_price_band`, `diet`, `exclude_allergens[]`, `max_price`, `max_prep_minutes`, `max_eta_minutes`, `limit` (`10`, max `30`) | **JWT required.** Preserves `R001`–`R120`; wraps `description` as `untrusted_description`; enforces stricter profile diet/allergens; `max_eta_minutes` uses default delivery address (`409 ADDRESS_REQUIRED` if missing) |
 | 2 | `get_menu` | `restaurant_id` | `query`, `veg_type`, `jain_only`, `exclude_allergens[]`, `max_price`, `min_spice`, `max_spice`, `max_prep_minutes`, `sort_by` | **JWT required.** Preserves `D0001`–`D3000`; enforces profile diet/allergens; flags `is_open: false` |
 | 3 | `add_to_cart` | `dish_id`, `quantity` (`1..50`, default `1`) | `mode` (`"add"` \| `"set"`, default `"add"`), `clear_if_different_restaurant` (`false`) | **JWT required.** Blocks closed restaurant, city mismatch, diet/allergen conflicts, mixed-restaurant carts. **Invalidates any unconsumed `order_previews` for this cart.** Supports `"make it three"` via `mode="set"` |
-| 4 | `view_cart` | *(none)* | *(none)* | **JWT required.** Live DB prices, `is_open`, estimated delivery/tax/total, `requires_high_value_confirm` |
-| 5 | `preview_order` | *(none; uses default address)* | `address_id` | **JWT required.** Blocks empty cart, closed restaurant, foreign/missing address, city mismatch, diet/allergen violation. Issues hashed CSPRNG `confirmation_id` bound to `cart_hash` + `address_id` |
-| 6 | `place_order` | `confirmation_id` | `high_value_confirmed` (`false`), `payment_method` (`COD`) | **JWT required.** Atomic `SELECT ... FOR UPDATE` redemption (Section 15); rejects invalid/expired/invalidated/replayed/mutated tokens & `>₹2,000` without `high_value_confirmed: true` |
-| 7 | `track_order` | `order_id` *(UUID or `order_code`)* | *(none)* | **JWT required.** Scoped to `user_id == current_user.id` |
-| 8 | `cancel_order` | `order_id` *(UUID or `order_code`)* | `reason` | **JWT required.** Scoped to `user_id == current_user.id`; allowed only in `PLACED`/`ACCEPTED` |
+| 4 | `swap_cart_item` | `old_dish_id` | `new_dish_id`, `replacement_query`, `less_spicy` (`false`), `max_spice` | **JWT required.** Atomic single-transaction swap under `SELECT ... FOR UPDATE`; enforces open restaurant, city, diet/allergens, lower/max spice, `MAX_QUANTITY = 50`; returns `AMBIGUOUS_SWAP_REPLACEMENT` on tied best candidates or `NO_SWAP_REPLACEMENT` when none exist; invalidates pending previews on success |
+| 5 | `view_cart` | *(none)* | *(none)* | **JWT required.** Live DB prices, `is_open`, estimated delivery/tax/total, `requires_high_value_confirm` |
+| 6 | `preview_order` | *(none; uses default address)* | `address_id` | **JWT required.** Blocks empty cart, closed restaurant, foreign/missing address, city mismatch, diet/allergen violation. Issues hashed CSPRNG `confirmation_id` bound to `cart_hash` + `address_id` |
+| 7 | `place_order` | `confirmation_id` | `high_value_confirmed` (`false`), `payment_method` (`COD`) | **JWT required.** Atomic `SELECT ... FOR UPDATE` redemption (Section 15); rejects invalid/expired/invalidated/replayed/mutated tokens & `>₹2,000` without `high_value_confirmed: true` |
+| 8 | `track_order` | `order_id` *(UUID or `order_code`)* | *(none)* | **JWT required.** Scoped to `user_id == current_user.id`; advances & persists lifecycle transitions idempotently |
+| 9 | `cancel_order` | `order_id` *(UUID or `order_code`)* | `reason` | **JWT required.** Scoped to `user_id == current_user.id`; allowed only in `PLACED`/`ACCEPTED` |
 
 ---
 
@@ -596,3 +604,15 @@ Transport: **Streamable HTTP** via official `mcp` Python SDK (`FastMCP`), mounte
   - `LLM_TIMEOUT_SECONDS` (`15`), `LLM_MAX_TOKENS` (`256`), `LLM_TEMPERATURE` (`0`)
   - `ENABLE_LLM_RESPONSE_REPHRASE` (`false`)
   - `CONFIRMATION_TTL_SECONDS` (`300`), `HIGH_VALUE_THRESHOLD_INR` (`2000`)
+
+---
+
+## 18. Trade-offs & Known Limitations
+
+- **Single-process auth rate limiter:** In-memory sliding window protects one worker; multi-worker/replica production deployments should add ingress/CDN or Redis rate limiting.
+- **No JWT revocation list:** Tokens remain valid until expiry (`JWT_ACCESS_TOKEN_EXPIRE_MINUTES`). Use shorter TTLs in high-security deployments.
+- **No distributed 2PC:** `/mcp` tool mutations and REST-side message/context persistence commit independently. Recovery relies on authoritative PostgreSQL state plus `reconcile_conversation_context()`.
+- **Local vs cloud inference:** Ollama `qwen3:4b` runs locally (observed ~12–17s median/turn across runs, `$0.00` external API cost, unmeasured local compute); production must configure a hosted structured-JSON provider (`LLM_PROVIDER=openai_compat`).
+- **Good-to-have items:** Redacted tool traces (`mcp_calls[]` & `extracted_intent`) are implemented in API, DB, and UI (`G1 partial`), while response token streaming, past-order preference memory (`G2`), and SSE/WebSocket live order tracking (`G3`) are **not** implemented.
+- **Browser walkthrough verification:** Automated Playwright/`chrome_devtools` walkthrough is blocked locally by Node `v20.14.0` (`chrome-devtools-mcp` requires Node `>= 20.19.0` LTS); manual browser verification remains on the release checklist.
+- **Dataset redistribution:** `data/` is excluded from Git and the Docker image pending redistribution permission verification.

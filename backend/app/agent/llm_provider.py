@@ -23,6 +23,8 @@ class LLMProviderError(RuntimeError):
 class LLMProvider(ABC):
     """Narrow interface isolating model transport from validation and routing."""
 
+    last_usage: dict[str, int] | None = None
+
     @abstractmethod
     async def generate_json(
         self,
@@ -120,6 +122,16 @@ class OllamaProvider(LLMProvider):
                 "LLM_BAD_RESPONSE",
                 "Ollama response did not include message.content string.",
             )
+        p_tok = body.get("prompt_eval_count")
+        c_tok = body.get("eval_count")
+        if isinstance(p_tok, int) and not isinstance(p_tok, bool) and isinstance(c_tok, int) and not isinstance(c_tok, bool):
+            self.last_usage = {
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "total_tokens": p_tok + c_tok,
+            }
+        else:
+            self.last_usage = None
         return content
 
     async def aclose(self) -> None:
@@ -221,6 +233,17 @@ class OpenAICompatProvider(LLMProvider):
                 "LLM_BAD_RESPONSE",
                 "LLM provider message content was not a string.",
             )
+        usage = body.get("usage") if isinstance(body, dict) else None
+        p_tok = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        c_tok = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        if isinstance(p_tok, int) and not isinstance(p_tok, bool) and isinstance(c_tok, int) and not isinstance(c_tok, bool):
+            self.last_usage = {
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "total_tokens": p_tok + c_tok,
+            }
+        else:
+            self.last_usage = None
         return content
 
     async def aclose(self) -> None:
