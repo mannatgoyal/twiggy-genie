@@ -249,6 +249,8 @@ export interface ConversationDetail {
 
 export interface ChatTurnResponse {
   conversation_id: string;
+  message_id?: string;
+  user_message_id?: string;
   response: string;
   action_kind: string;
   reason_code: string;
@@ -258,4 +260,54 @@ export interface ChatTurnResponse {
   order: OrderSummary | null;
   requires_confirmation: boolean;
   requires_high_value_confirm: boolean;
+}
+
+export interface StreamMessageStartEvent {
+  conversation_id: string;
+  user_message_id: string;
+  assistant_message_id: string;
+  timestamp: string;
+}
+
+export interface StreamStatusEvent {
+  stage: string;
+  label: string;
+}
+
+export interface StreamToolStartEvent {
+  call_index: number;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  read_only: boolean;
+}
+
+export interface StreamToolResultEvent {
+  call_index: number;
+  tool_name: string;
+  ok: boolean;
+  error_code: string | null;
+  read_only: boolean;
+  summary: string;
+}
+
+export interface StreamTextDeltaEvent {
+  delta: string;
+  seq: number;
+}
+
+export interface StreamErrorEvent {
+  code: string;
+  message: string;
+  retryable?: boolean;
+  conversation_id?: string | null;
+}
+
+export interface LiveToolCall {
+  call_index: number;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  read_only: boolean;
+  status: "running" | "ok" | "error";
+  error_code?: string | null;
+  summary?: string;
 }

@@ -8,6 +8,12 @@ import type {
   OrderPreview,
   OrderSummary,
   Restaurant,
+  StreamErrorEvent,
+  StreamMessageStartEvent,
+  StreamStatusEvent,
+  StreamTextDeltaEvent,
+  StreamToolResultEvent,
+  StreamToolStartEvent,
   UserAddress,
   UserProfile,
 } from "../types";
@@ -469,6 +475,168 @@ export const api = {
         : null,
       order: data.order ? validateOrderSummary(data.order) : null,
     };
+  },
+  streamChat: async (
+    payload: { message: string; conversation_id?: string | null },
+    handlers: {
+      onMessageStart?: (event: StreamMessageStartEvent) => void;
+      onStatus?: (event: StreamStatusEvent) => void;
+      onToolStart?: (event: StreamToolStartEvent) => void;
+      onToolResult?: (event: StreamToolResultEvent) => void;
+      onTextDelta?: (event: StreamTextDeltaEvent) => void;
+      onTerminalBuffered?: () => void;
+    },
+    options: { signal?: AbortSignal } = {}
+  ): Promise<ChatTurnResponse> => {
+    const response = await fetch("/api/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      credentials: "include",
+      signal: options.signal,
+      body: JSON.stringify(
+        payload.conversation_id
+          ? { message: payload.message, conversation_id: payload.conversation_id }
+          : { message: payload.message }
+      ),
+    });
+
+    if (!response.ok) {
+      let body: {
+        error?: { code?: string; message?: string; details?: Record<string, unknown> };
+      } | null = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+      if (response.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+      throw new ApiError(
+        response.status,
+        body?.error?.code ?? "HTTP_ERROR",
+        body?.error?.message ?? `Request failed (${response.status}).`,
+        body?.error?.details ?? {}
+      );
+    }
+
+    if (!response.body) {
+      throw new ApiError(
+        502,
+        "STREAM_UNAVAILABLE",
+        "Streaming response body is not available."
+      );
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let lastEventId = 0;
+    let lastTextSeq = -1;
+    let bufferedComplete: ChatTurnResponse | null = null;
+    let bufferedError: StreamErrorEvent | null = null;
+
+    const processBlock = (rawBlock: string) => {
+      if (!rawBlock.trim()) return;
+      let eventId: number | null = null;
+      let eventType = "";
+      const dataLines: string[] = [];
+      for (const line of rawBlock.split("\n")) {
+        if (line.startsWith("id: ")) {
+          const parsed = Number(line.slice(4).trim());
+          if (Number.isInteger(parsed)) eventId = parsed;
+        } else if (line.startsWith("event: ")) {
+          eventType = line.slice(7).trim();
+        } else if (line.startsWith("data: ")) {
+          dataLines.push(line.slice(6));
+        }
+      }
+      if (!eventType || dataLines.length === 0) return;
+      if (eventId !== null) {
+        if (eventId <= lastEventId) return;
+        lastEventId = eventId;
+      }
+      // Do not process events after a terminal frame has been buffered.
+      if (bufferedComplete || bufferedError) return;
+
+      const parsedData = JSON.parse(dataLines.join("\n")) as unknown;
+      if (eventType === "message_start") {
+        handlers.onMessageStart?.(parsedData as StreamMessageStartEvent);
+      } else if (eventType === "status") {
+        handlers.onStatus?.(parsedData as StreamStatusEvent);
+      } else if (eventType === "tool_start") {
+        handlers.onToolStart?.(parsedData as StreamToolStartEvent);
+      } else if (eventType === "tool_result") {
+        handlers.onToolResult?.(parsedData as StreamToolResultEvent);
+      } else if (eventType === "text_delta") {
+        const td = parsedData as StreamTextDeltaEvent;
+        if (typeof td.seq === "number" && td.seq <= lastTextSeq) return;
+        if (typeof td.seq === "number") lastTextSeq = td.seq;
+        handlers.onTextDelta?.(td);
+      } else if (eventType === "message_complete") {
+        const rawTurn = parsedData as ChatTurnResponse;
+        bufferedComplete = {
+          ...rawTurn,
+          pending_confirmation: rawTurn.pending_confirmation
+            ? validateOrderPreview(rawTurn.pending_confirmation)
+            : null,
+          order: rawTurn.order ? validateOrderSummary(rawTurn.order) : null,
+        };
+        // Keep consuming until reader.read() returns done === true before finalizing!
+        handlers.onTerminalBuffered?.();
+      } else if (eventType === "error") {
+        bufferedError = parsedData as StreamErrorEvent;
+        handlers.onTerminalBuffered?.();
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (value) {
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+          let splitIdx = buffer.indexOf("\n\n");
+          while (splitIdx !== -1) {
+            const block = buffer.slice(0, splitIdx);
+            buffer = buffer.slice(splitIdx + 2);
+            processBlock(block);
+            splitIdx = buffer.indexOf("\n\n");
+          }
+        }
+        if (done) {
+          buffer += decoder.decode().replace(/\r\n/g, "\n");
+          if (buffer.trim()) {
+            for (const tail of buffer.split("\n\n")) {
+              processBlock(tail);
+            }
+          }
+          break;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const finalError = bufferedError as StreamErrorEvent | null;
+    if (finalError) {
+      throw new ApiError(
+        500,
+        finalError.code || "STREAM_ERROR",
+        finalError.message || "Streaming chat failed."
+      );
+    }
+    const finalComplete = bufferedComplete as ChatTurnResponse | null;
+    if (!finalComplete) {
+      throw new ApiError(
+        502,
+        "STREAM_INTERRUPTED",
+        "Response stream ended unexpectedly before completion."
+      );
+    }
+    return finalComplete;
   },
   confirmChatOrder: async (payload: {
     confirmation_id: string;

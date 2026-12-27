@@ -3,6 +3,7 @@ import { ApiError, api } from "../api/client";
 import type {
   ChatMessage,
   ConversationSummary,
+  LiveToolCall,
   OrderPreview,
   OrderSummary,
 } from "../types";
@@ -28,11 +29,17 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
   const [loadingList, setLoadingList] = useState(true);
   const [loadingConv, setLoadingConv] = useState(false);
   const [sending, setSending] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
+  const [streamStatus, setStreamStatus] = useState<string | null>(null);
+  const [streamText, setStreamText] = useState("");
+  const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [pendingPreview, setPendingPreview] = useState<OrderPreview | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const streamConvIdRef = useRef<string | null>(null);
 
   const loadConversations = async () => {
     setLoadingList(true);
@@ -72,7 +79,13 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, pendingPreview, sending]);
+  }, [messages, pendingPreview, sending, streamText, liveTools]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const handleNewChat = async () => {
     setError(null);
@@ -96,6 +109,10 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
     }
   };
 
+  const handleStop = () => {
+    abortRef.current?.abort();
+  };
+
   const handleSend = async (e?: FormEvent, overrideText?: string) => {
     e?.preventDefault();
     const text = (overrideText ?? input).trim();
@@ -103,7 +120,15 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
     setError(null);
     setConfirmError(null);
     setSending(true);
+    setFinalizing(false);
+    setStreamStatus("Starting request…");
+    setStreamText("");
+    setLiveTools([]);
+    streamConvIdRef.current = activeConvId;
     if (!overrideText) setInput("");
+
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     const tempId = `tmp-${Date.now()}`;
     setMessages((prev) => [
@@ -111,32 +136,100 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
       { id: tempId, role: "user", content: text },
     ]);
 
-    try {
-      const turn = await api.sendChat({
-        message: text,
-        conversation_id: activeConvId,
-      });
-      setActiveConvId(turn.conversation_id);
-      setPendingPreview(turn.pending_confirmation ?? null);
+    let partialText = "";
+    let partialTools: LiveToolCall[] = [];
+    let resolvedConvId: string | null = activeConvId;
 
-      setMessages((prev) => [
-        ...prev,
+    try {
+      // Strictly wait for stream EOF (done: true) before unlocking controls or applying final DTO.
+      const turn = await api.streamChat(
         {
-          id: `asst-${Date.now()}`,
-          role: "assistant",
-          content: turn.response,
-          extracted_intent: turn.extracted_intent,
-          mcp_calls: turn.mcp_calls,
-          metadata: {
-            action_kind: turn.action_kind,
-            reason_code: turn.reason_code,
+          message: text,
+          conversation_id: activeConvId,
+        },
+        {
+          onMessageStart: (evt) => {
+            resolvedConvId = evt.conversation_id;
+            streamConvIdRef.current = evt.conversation_id;
+            setActiveConvId(evt.conversation_id);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === tempId ? { ...m, id: evt.user_message_id } : m
+              )
+            );
+          },
+          onStatus: (evt) => {
+            setStreamStatus(evt.label);
+          },
+          onToolStart: (evt) => {
+            const next: LiveToolCall = {
+              call_index: evt.call_index,
+              tool_name: evt.tool_name,
+              arguments: evt.arguments,
+              read_only: evt.read_only,
+              status: "running",
+            };
+            partialTools = [...partialTools, next];
+            setLiveTools(partialTools);
+          },
+          onToolResult: (evt) => {
+            partialTools = partialTools.map((tc) =>
+              tc.call_index === evt.call_index
+                ? {
+                    ...tc,
+                    status: evt.ok ? "ok" : "error",
+                    error_code: evt.error_code,
+                    summary: evt.summary,
+                  }
+                : tc
+            );
+            setLiveTools(partialTools);
+          },
+          onTextDelta: (evt) => {
+            partialText += evt.delta;
+            setStreamText(partialText);
+          },
+          onTerminalBuffered: () => {
+            // Keep input & confirmation controls locked until stream EOF (done: true)!
+            setFinalizing(true);
+            setStreamStatus("Finalizing turn…");
           },
         },
-      ]);
+        { signal: controller.signal }
+      );
+
+      const finalizedId = turn.message_id ?? `asst-${Date.now()}`;
+      setActiveConvId(turn.conversation_id);
+      setPendingPreview(turn.pending_confirmation ?? null);
+      setStreamStatus(null);
+      setStreamText("");
+      setLiveTools([]);
+      setFinalizing(false);
+
+      // Atomically swap the temporary streaming bubble for the finalized assistant message.
+      setMessages((prev) =>
+        prev.some((m) => m.id === finalizedId)
+          ? prev
+          : [
+              ...prev,
+              {
+                id: finalizedId,
+                role: "assistant",
+                content: turn.response,
+                extracted_intent: turn.extracted_intent,
+                mcp_calls: turn.mcp_calls,
+                metadata: {
+                  action_kind: turn.action_kind,
+                  reason_code: turn.reason_code,
+                },
+              },
+            ]
+      );
 
       const mutating = turn.mcp_calls.some(
         (c) =>
           c.tool_name === "add_to_cart" ||
+          c.tool_name === "swap_cart_item" ||
           c.tool_name === "place_order" ||
           c.tool_name === "cancel_order"
       );
@@ -151,13 +244,58 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
       const list = await api.listConversations();
       setConversations(list);
     } catch (err) {
-      setError(
-        err instanceof ApiError
+      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      const notice = isAbort
+        ? "Response stopped before completion. Any already-dispatched cart or order action may still have completed; cart and conversation state have been reconciled."
+        : err instanceof ApiError
           ? err.message
-          : "Chat request failed. Check backend/LLM availability."
-      );
+          : "Chat stream failed before completion. Check backend/LLM availability.";
+      setError(notice);
+      setStreamStatus(null);
+      setStreamText("");
+      setLiveTools([]);
+      setFinalizing(false);
+
+      // Never render an interrupted turn as successfully completed and never auto-retry!
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `interrupted-${Date.now()}`,
+          role: "assistant",
+          content: partialText
+            ? `${partialText}\n\n[Interrupted before completion]`
+            : isAbort
+              ? "[Stopped before completion]"
+              : "[Response interrupted before completion]",
+          metadata: {
+            action_kind: "interrupted",
+            reason_code: isAbort
+              ? "CLIENT_ABORTED"
+              : err instanceof ApiError
+                ? err.code
+                : "STREAM_INTERRUPTED",
+          },
+        },
+      ]);
+
+      // Reconcile cart and conversation metadata safely after interruption.
+      await onCartChanged();
+      const targetConvId = resolvedConvId ?? streamConvIdRef.current;
+      if (targetConvId) {
+        try {
+          const list = await api.listConversations();
+          setConversations(list);
+        } catch {
+          // Keep existing sidebar state on reconciliation failure.
+        }
+      }
     } finally {
+      abortRef.current = null;
       setSending(false);
+      setFinalizing(false);
+      setStreamStatus(null);
+      setStreamText("");
+      setLiveTools([]);
     }
   };
 
@@ -270,7 +408,7 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
                     ? "bg-orange-500 text-white"
                     : m.metadata?.action_kind === "clarify"
                       ? "border border-sky-200 bg-sky-50 text-stone-900"
-                      : m.metadata?.action_kind === "refuse"
+                      : m.metadata?.action_kind === "refuse" || m.metadata?.action_kind === "interrupted"
                         ? "border border-red-200 bg-red-50 text-stone-900"
                         : "border border-stone-200 bg-stone-50 text-stone-900"
                 }`}
@@ -323,10 +461,42 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
             </div>
           ))}
 
-          {sending && (
+          {sending && (streamStatus !== null || streamText.length > 0 || liveTools.length > 0) && (
             <div className="flex justify-start">
-              <div className="rounded-2xl border border-stone-200 bg-stone-50 px-4 py-2.5 text-sm text-stone-500">
-                Thinking & validating via MCP…
+              <div className="max-w-[85%] rounded-2xl border border-orange-200 bg-orange-50/40 px-4 py-2.5 text-sm text-stone-800 shadow-xs">
+                <div className="mb-1 flex items-center gap-2 text-xs text-orange-700">
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-orange-500" />
+                  <span>{streamStatus ?? "Thinking & validating via MCP…"}</span>
+                </div>
+                {liveTools.length > 0 && (
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    {liveTools.map((tc) => (
+                      <span
+                        key={`${tc.tool_name}-${tc.call_index}`}
+                        className={`rounded px-2 py-0.5 font-mono text-[10px] ${
+                          tc.status === "running"
+                            ? "animate-pulse bg-amber-100 text-amber-800 ring-1 ring-amber-300"
+                            : tc.status === "ok"
+                              ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                              : "bg-red-50 text-red-700 ring-1 ring-red-200"
+                        }`}
+                      >
+                        {tc.tool_name}: {tc.status}
+                        {tc.summary ? ` · ${tc.summary}` : ""}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {streamText && (
+                  <p className="whitespace-pre-wrap leading-relaxed text-stone-900">
+                    {streamText}
+                  </p>
+                )}
+                {finalizing && (
+                  <p className="mt-1 text-[10px] text-stone-500">
+                    Completing delivery verification…
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -334,7 +504,7 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
           {pendingPreview && (
             <ConfirmationCard
               preview={pendingPreview}
-              submitting={confirming}
+              submitting={confirming || sending}
               error={confirmError}
               onConfirm={(hv) => void handleConfirmPreview(hv)}
               onDismiss={() => {
@@ -365,13 +535,24 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
             placeholder="Ask for restaurants, menus, cart changes, preview, track or cancel…"
             className="flex-1 rounded-lg border border-stone-300 px-3.5 py-2 text-sm focus:border-orange-500 focus:outline-none disabled:bg-stone-100"
           />
-          <button
-            type="submit"
-            disabled={sending || !input.trim()}
-            className="rounded-lg bg-orange-500 px-4 py-2 text-sm font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
-          >
-            Send
-          </button>
+          {sending ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              disabled={finalizing}
+              className="rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              className="rounded-lg bg-orange-500 px-4 py-2 text-sm font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+            >
+              Send
+            </button>
+          )}
         </form>
       </section>
     </div>
