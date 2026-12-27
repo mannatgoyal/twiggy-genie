@@ -18,6 +18,7 @@ Request lifecycle:
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
@@ -57,6 +58,7 @@ from app.models.users import User
 from app.services import orders as order_service
 
 
+logger = logging.getLogger(__name__)
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 _SENSITIVE_KEYS = frozenset(
@@ -206,8 +208,28 @@ def persist_delivered_high_value_warning(delivery: HighValueWarningDelivery) -> 
             preview_id=delivery.preview_id,
             delivered_message=delivery.delivered_message,
         )
-    except AppError:
+    except AppError as exc:
         session.rollback()
+        logger.warning(
+            "high_value_warning_persistence_rejected",
+            extra={
+                "conversation_id": str(delivery.conversation_id),
+                "preview_id": delivery.preview_id,
+                "user_id": str(delivery.user_id),
+                "error_code": exc.code,
+            },
+        )
+    except SQLAlchemyError as exc:
+        session.rollback()
+        logger.warning(
+            "high_value_warning_persistence_db_error",
+            extra={
+                "conversation_id": str(delivery.conversation_id),
+                "preview_id": delivery.preview_id,
+                "user_id": str(delivery.user_id),
+                "error_type": type(exc).__name__,
+            },
+        )
     finally:
         session.close()
 

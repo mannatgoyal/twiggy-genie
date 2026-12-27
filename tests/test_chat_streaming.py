@@ -727,3 +727,151 @@ def test_sse_terminal_event_vs_eof_ordering_and_security_headers(live_chat_app, 
                 assert db.scalar(select(func.count(Order.id)).where(Order.user_id == uid)) == 1
     finally:
         cleanup_users_by_id(created_users)
+
+
+def test_sse_hv_warning_db_commit_failure_rolls_back_and_fails_closed(
+    live_chat_app,
+    monkeypatch,
+    caplog,
+):
+    """A SQLAlchemy commit failure during post-send HV warning persistence must:
+    - Roll back and close the DB session safely
+    - Log a structured warning without sensitive tokens/customer data
+    - Close the SSE stream cleanly (`more_body=False`) without escaping after message_complete
+    - Leave `high_value_warned_preview_id` unset so subsequent confirm fails closed
+    """
+    import logging
+
+    from sqlalchemy.exc import OperationalError
+
+    import app.agent.orchestrator as orchestrator_module
+
+    base_url, provider = live_chat_app
+    created_users: list[uuid.UUID] = []
+    real_factory = orchestrator_module.get_session_factory()
+
+    rollback_called = False
+    session_closed = False
+
+    class _FailingCommitSession:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def scalar(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.scalar(*args, **kwargs)
+
+        def commit(self) -> None:
+            raise OperationalError("COMMIT", {}, Exception("simulated secret_db_token failure"))
+
+        def rollback(self) -> None:
+            nonlocal rollback_called
+            rollback_called = True
+            self._inner.rollback()
+
+        def close(self) -> None:
+            nonlocal session_closed
+            session_closed = True
+            self._inner.close()
+
+    def _failing_session_factory():
+        def _make() -> _FailingCommitSession:
+            return _FailingCommitSession(real_factory())
+
+        return _make
+
+    try:
+        with httpx.Client(trust_env=False, timeout=15.0) as client:
+            u = _register_and_address(client, base_url, city="Bengaluru", diet="veg")
+            uid = u["id"]
+            created_users.append(uid)
+            h = u["headers"]
+
+            assert client.post(
+                f"{base_url}/api/v1/cart/items",
+                headers=h,
+                json={"dish_id": "D0001", "quantity": 6, "mode": "set"},
+            ).status_code == 200
+            conv_id = client.post(
+                f"{base_url}/api/v1/conversations",
+                headers=h,
+                json={"title": "HV DB failure"},
+            ).json()["data"]["id"]
+
+            # 1. Simulate SQLAlchemyError during post-message_complete HV warning commit.
+            monkeypatch.setattr(orchestrator_module, "get_session_factory", _failing_session_factory)
+            provider.push(_ext("preview_order"))
+
+            with caplog.at_level(logging.WARNING, logger="app.agent.orchestrator"):
+                r_prev, ev_prev = _stream_chat(
+                    client, base_url, headers=h, message="Preview my order", conversation_id=conv_id
+                )
+
+            assert r_prev.status_code == 200
+            terminals = [e for e in ev_prev if e["event"] in ("message_complete", "error")]
+            assert len(terminals) == 1 and terminals[0]["event"] == "message_complete"
+            prev_term = terminals[0]["data"]
+            assert prev_term["requires_high_value_confirm"] is True
+            raw_token = prev_term["pending_confirmation"]["confirmation_id"]
+            preview_id = prev_term["pending_confirmation"]["preview_id"]
+
+            assert rollback_called is True
+            assert session_closed is True
+
+            # Verify structured warning logged without sensitive fields
+            db_warn_logs = [
+                rec for rec in caplog.records if rec.getMessage() == "high_value_warning_persistence_db_error"
+            ]
+            assert len(db_warn_logs) == 1
+            rec = db_warn_logs[0]
+            assert rec.conversation_id == conv_id
+            assert rec.preview_id == preview_id
+            assert rec.user_id == str(uid)
+            assert rec.error_type == "OperationalError"
+            assert raw_token not in rec.getMessage()
+            assert "secret_db_token" not in str(rec.__dict__)
+            assert u["token"] not in str(rec.__dict__)
+
+            # Warning marker MUST NOT be persisted in PostgreSQL
+            with real_factory() as db:
+                conv_row = db.scalar(select(Conversation).where(Conversation.id == uuid.UUID(conv_id)))
+                assert conv_row is not None
+                assert conv_row.context.get("pending_preview_id") == preview_id
+                assert conv_row.context.get("high_value_warned_preview_id") is None
+
+            # Restore real session factory; immediate confirm MUST still fail closed!
+            monkeypatch.setattr(orchestrator_module, "get_session_factory", lambda: real_factory)
+            provider.push(_ext("confirm_order"))
+            _, ev_blocked = _stream_chat(
+                client,
+                base_url,
+                headers=h,
+                message="Yes, I confirm this high-value order",
+                conversation_id=conv_id,
+            )
+            blocked_term = [e for e in ev_blocked if e["event"] == "message_complete"][0]["data"]
+            assert blocked_term["order"] is None
+            assert blocked_term["reason_code"] == "HIGH_VALUE_CONFIRMATION_REQUIRED"
+
+            with real_factory() as db:
+                assert db.scalar(select(func.count(Order.id)).where(Order.user_id == uid)) == 0
+                conv_row = db.scalar(select(Conversation).where(Conversation.id == uuid.UUID(conv_id)))
+                assert conv_row is not None
+                # The re-delivered warning turn (with DB healthy) now records the marker.
+                assert conv_row.context.get("high_value_warned_preview_id") == preview_id
+
+            # Final explicit high-value confirmation succeeds cleanly (1 order total).
+            provider.push(_ext("confirm_order"))
+            _, ev_ok = _stream_chat(
+                client,
+                base_url,
+                headers=h,
+                message="Yes, I confirm this high-value order",
+                conversation_id=conv_id,
+            )
+            ok_term = [e for e in ev_ok if e["event"] == "message_complete"][0]["data"]
+            assert ok_term["order"] is not None
+            assert ok_term["order"]["total_amount"] == 2161
+            with real_factory() as db:
+                assert db.scalar(select(func.count(Order.id)).where(Order.user_id == uid)) == 1
+    finally:
+        cleanup_users_by_id(created_users)

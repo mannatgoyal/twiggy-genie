@@ -129,12 +129,17 @@ export function ConfirmationCard({
       </dl>
 
       {preview.requires_high_value_confirm && (
-        <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900">
+        <label
+          className={`mt-3 flex items-start gap-2.5 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900 ${
+            submitting ? "cursor-not-allowed opacity-75" : "cursor-pointer"
+          }`}
+        >
           <input
             type="checkbox"
             checked={hvChecked}
+            disabled={submitting}
             onChange={(e) => setHvChecked(e.target.checked)}
-            className="mt-0.5 h-4 w-4 accent-red-600"
+            className="mt-0.5 h-4 w-4 accent-red-600 disabled:cursor-not-allowed"
           />
           <span>
             <strong>High-value order warning (above ₹2,000):</strong> I explicitly

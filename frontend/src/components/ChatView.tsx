@@ -40,6 +40,20 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const streamConvIdRef = useRef<string | null>(null);
+  const streamGenRef = useRef(0);
+
+  const cancelActiveStream = () => {
+    streamGenRef.current += 1;
+    const activeController = abortRef.current;
+    abortRef.current = null;
+    streamConvIdRef.current = null;
+    activeController?.abort();
+    setSending(false);
+    setFinalizing(false);
+    setStreamStatus(null);
+    setStreamText("");
+    setLiveTools([]);
+  };
 
   const loadConversations = async () => {
     setLoadingList(true);
@@ -57,18 +71,38 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
   };
 
   const openConversation = async (id: string) => {
+    const wasStreaming = abortRef.current !== null;
+    if (wasStreaming) {
+      cancelActiveStream();
+    }
+    const navGen = ++streamGenRef.current;
     setLoadingConv(true);
     setError(null);
     setPendingPreview(null);
     setConfirmError(null);
     try {
       const detail = await api.getConversation(id);
+      if (streamGenRef.current !== navGen) return;
       setActiveConvId(detail.id);
       setMessages(detail.messages);
+      if (wasStreaming) {
+        try {
+          const list = await api.listConversations();
+          if (streamGenRef.current === navGen) {
+            setConversations(list);
+          }
+        } catch {
+          // Keep existing sidebar state on reconciliation failure.
+        }
+        await onCartChanged();
+      }
     } catch (err) {
+      if (streamGenRef.current !== navGen) return;
       setError(err instanceof ApiError ? err.message : "Could not load conversation.");
     } finally {
-      setLoadingConv(false);
+      if (streamGenRef.current === navGen) {
+        setLoadingConv(false);
+      }
     }
   };
 
@@ -83,16 +117,25 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
 
   useEffect(() => {
     return () => {
+      streamGenRef.current += 1;
       abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
 
   const handleNewChat = async () => {
+    const wasStreaming = abortRef.current !== null;
+    if (wasStreaming) {
+      cancelActiveStream();
+    }
+    const navGen = ++streamGenRef.current;
+    setLoadingConv(false);
     setError(null);
     setPendingPreview(null);
     setConfirmError(null);
     try {
       const created = await api.createConversation("New conversation");
+      if (streamGenRef.current !== navGen) return;
       setActiveConvId(created.id);
       setMessages([]);
       setConversations((prev) => [
@@ -104,7 +147,19 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
         },
         ...prev,
       ]);
+      if (wasStreaming) {
+        try {
+          const list = await api.listConversations();
+          if (streamGenRef.current === navGen) {
+            setConversations(list);
+          }
+        } catch {
+          // Keep optimistic sidebar list on reconciliation failure.
+        }
+        await onCartChanged();
+      }
     } catch (err) {
+      if (streamGenRef.current !== navGen) return;
       setError(err instanceof ApiError ? err.message : "Could not create conversation.");
     }
   };
@@ -128,6 +183,8 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
     if (!overrideText) setInput("");
 
     const controller = new AbortController();
+    const reqGen = ++streamGenRef.current;
+    const isCurrent = () => streamGenRef.current === reqGen;
     abortRef.current = controller;
 
     const tempId = `tmp-${Date.now()}`;
@@ -149,6 +206,7 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
         },
         {
           onMessageStart: (evt) => {
+            if (!isCurrent()) return;
             resolvedConvId = evt.conversation_id;
             streamConvIdRef.current = evt.conversation_id;
             setActiveConvId(evt.conversation_id);
@@ -159,9 +217,11 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
             );
           },
           onStatus: (evt) => {
+            if (!isCurrent()) return;
             setStreamStatus(evt.label);
           },
           onToolStart: (evt) => {
+            if (!isCurrent()) return;
             const next: LiveToolCall = {
               call_index: evt.call_index,
               tool_name: evt.tool_name,
@@ -173,6 +233,7 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
             setLiveTools(partialTools);
           },
           onToolResult: (evt) => {
+            if (!isCurrent()) return;
             partialTools = partialTools.map((tc) =>
               tc.call_index === evt.call_index
                 ? {
@@ -186,10 +247,12 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
             setLiveTools(partialTools);
           },
           onTextDelta: (evt) => {
+            if (!isCurrent()) return;
             partialText += evt.delta;
             setStreamText(partialText);
           },
           onTerminalBuffered: () => {
+            if (!isCurrent()) return;
             // Keep input & confirmation controls locked until stream EOF (done: true)!
             setFinalizing(true);
             setStreamStatus("Finalizing turn…");
@@ -197,6 +260,8 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
         },
         { signal: controller.signal }
       );
+
+      if (!isCurrent()) return;
 
       const finalizedId = turn.message_id ?? `asst-${Date.now()}`;
       setActiveConvId(turn.conversation_id);
@@ -236,14 +301,18 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
       if (mutating) {
         await onCartChanged();
       }
+      if (!isCurrent()) return;
       if (turn.order) {
         await onOrderPlaced(turn.order);
+        if (!isCurrent()) return;
         setPendingPreview(null);
       }
 
       const list = await api.listConversations();
+      if (!isCurrent()) return;
       setConversations(list);
     } catch (err) {
+      if (!isCurrent()) return;
       const isAbort = err instanceof DOMException && err.name === "AbortError";
       const notice = isAbort
         ? "Response stopped before completion. Any already-dispatched cart or order action may still have completed; cart and conversation state have been reconciled."
@@ -280,22 +349,29 @@ export function ChatView({ onCartChanged, onOrderPlaced }: Props) {
 
       // Reconcile cart and conversation metadata safely after interruption.
       await onCartChanged();
+      if (!isCurrent()) return;
       const targetConvId = resolvedConvId ?? streamConvIdRef.current;
       if (targetConvId) {
         try {
           const list = await api.listConversations();
-          setConversations(list);
+          if (isCurrent()) {
+            setConversations(list);
+          }
         } catch {
           // Keep existing sidebar state on reconciliation failure.
         }
       }
     } finally {
-      abortRef.current = null;
-      setSending(false);
-      setFinalizing(false);
-      setStreamStatus(null);
-      setStreamText("");
-      setLiveTools([]);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (isCurrent()) {
+        setSending(false);
+        setFinalizing(false);
+        setStreamStatus(null);
+        setStreamText("");
+        setLiveTools([]);
+      }
     }
   };
 
